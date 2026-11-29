@@ -1,12 +1,11 @@
 use super::{
-    EVALUATOR_ID, Query, ReadInventory, Receipt, Standing, assess_with_inventory,
-    check_receipt_budget, deposit_receipt_for_evaluator, manifest_encoding, receipt_document,
+    Assessment, Query, ReadInventory, Receipt, Standing, assess_with_inventory,
+    check_receipt_budget, receipt_document,
 };
 use crate::{
-    migration::Equivalence,
     profile::{Document, Kind, PUBLIC},
-    store::{Archive, InventoryReader, Snapshot},
-    wire::{Format, Id},
+    store::{Archive, ByteBudget, InventoryReader, Snapshot},
+    wire::Id,
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Transaction, TransactionBehavior};
@@ -37,14 +36,14 @@ pub struct Reassessment {
 
 pub(crate) struct RebuiltReceipt {
     pub(crate) receipt: Receipt,
-    identities: [Id; 2],
+    pub(crate) bytes_left: ByteBudget,
+    identity: Id,
+    historical_public_identity: Id,
 }
 
 impl RebuiltReceipt {
-    pub(crate) fn matches(&self, id: Id, aliases: &Equivalence) -> bool {
-        self.identities
-            .iter()
-            .any(|&expected| aliases.equivalent(id, expected))
+    pub(crate) fn matches(&self, id: Id) -> bool {
+        self.identity == id || self.historical_public_identity == id
     }
 }
 
@@ -53,15 +52,19 @@ pub(crate) fn rebuild_receipt(
     historical: &Snapshot,
     pinned_head: Id,
     query: &Query,
-    evaluator: &str,
     recorded: &Document,
     inventory: &mut ReadInventory,
+    audit_public_id: Option<Id>,
 ) -> Result<RebuiltReceipt> {
     ensure!(
         historical.id()? == pinned_head,
         "receipt horizon differs from the pinned head"
     );
-    let receipt = assess_with_inventory(store, historical, query, evaluator, inventory)?.receipt;
+    let Assessment {
+        receipt,
+        mut bytes_left,
+        ..
+    } = assess_with_inventory(store, historical, query, inventory)?;
     let predecessor = recorded
         .roles("reassessed-from")
         .next()
@@ -74,21 +77,28 @@ pub(crate) fn rebuild_receipt(
             "reassessment predecessor covers another target"
         );
     }
-    let expected = receipt_document(
-        store,
-        historical,
-        pinned_head,
-        query,
-        &receipt,
-        evaluator,
-        predecessor,
-    )?
-    .encode(Id::blob(PUBLIC))?;
-    let identities =
-        [Format::A, Format::B].map(|format| Id::record(format, &expected.encode(format)));
+    let view = InventoryReader::materialized(store, historical);
+    let document = receipt_document(&view, pinned_head, query, &receipt, predecessor)?;
+    // The earlier public writer needs only the replayed content for an identity
+    // audit. Issuing a derivative always checks the source grants within budget.
+    let mut expected = document.encode(Id::blob(PUBLIC))?;
+    let historical_public_identity = Id::record(&expected.encode());
+    let identity = if audit_public_id == Some(historical_public_identity) {
+        historical_public_identity
+    } else {
+        let acl = view.access_for_derivative(&document, &mut bytes_left, None)?;
+        if acl == PUBLIC {
+            historical_public_identity
+        } else {
+            expected.access = Id::blob(&acl);
+            Id::record(&expected.encode())
+        }
+    };
     Ok(RebuiltReceipt {
         receipt,
-        identities,
+        bytes_left,
+        identity,
+        historical_public_identity,
     })
 }
 
@@ -101,56 +111,61 @@ fn assessment_document(document: Document) -> Result<Document> {
         document.kind == Kind::Assessment,
         "expected an assessment receipt"
     );
+    super::require_evaluator(&document.field::<String>("evaluator")?)?;
     Ok(document)
 }
 
 impl Archive {
-    /// Re-run the recorded evaluator with its saved limits on the original evidence horizon.
-    pub fn replay_assessment(&self, view: &Snapshot, id: Id) -> Result<ReceiptReplay> {
-        self.replay_assessment_with_mappings(view, id, &[])
-    }
-
-    /// Replay a receipt using additional checked format mappings from the selected view.
-    pub fn replay_assessment_with_mappings(
+    /// Rebuild a source receipt in the selected custody view before issuing a derivative.
+    pub(crate) fn verified_receipt(
         &self,
         view: &Snapshot,
         id: Id,
-        mappings: &[Id],
-    ) -> Result<ReceiptReplay> {
-        self.replay_receipt(
-            Some(InventoryReader::materialized(self, view)),
-            id,
-            mappings,
-        )
+    ) -> Result<(Document, Snapshot, RebuiltReceipt)> {
+        let recorded = saved_assessment(self, view, id)?;
+        let query: Query = recorded.field("original_query")?;
+        check_receipt_budget(&query)?;
+        let head = recorded.one("snapshot")?;
+        let historical = self.receipt_horizon(view, head)?;
+        let rebuilt = rebuild_receipt(
+            self,
+            &historical,
+            head,
+            &query,
+            &recorded,
+            &mut ReadInventory::default(),
+            None,
+        )?;
+        ensure!(
+            rebuilt.matches(id),
+            "receipt fields or dependencies do not replay; reassessment required"
+        );
+        Ok((recorded, historical, rebuilt))
+    }
+
+    /// Re-run the recorded evaluator with its saved limits on the original evidence horizon.
+    pub fn replay_assessment(&self, view: &Snapshot, id: Id) -> Result<ReceiptReplay> {
+        self.replay_receipt(Some(InventoryReader::materialized(self, view)), id)
     }
 
     #[cfg(feature = "cli")]
-    pub(crate) fn replay_assessment_at(
-        &self,
-        head: Id,
-        id: Id,
-        mappings: &[Id],
-    ) -> Result<ReceiptReplay> {
+    pub(crate) fn replay_assessment_at(&self, head: Id, id: Id) -> Result<ReceiptReplay> {
         self.with_read_view(|| {
             let header = self.snapshot_header(self.selected_search_id(Some(head))?)?;
-            let view = match &header.manifest {
-                Some(manifest) => InventoryReader::paged(self, manifest.clone()),
-                None => InventoryReader::materialized(self, &header),
-            };
-            self.replay_receipt(Some(view), id, mappings)
+            let view = InventoryReader::paged(self, header.manifest);
+            self.replay_receipt(Some(view), id)
         })
     }
 
     /// Replay a local receipt against its independently admitted original horizon.
     pub fn replay_local_assessment(&self, id: Id) -> Result<ReceiptReplay> {
-        self.replay_receipt(None, id, &[])
+        self.replay_receipt(None, id)
     }
 
     fn replay_receipt(
         &self,
         mut view: Option<InventoryReader<'_>>,
         id: Id,
-        mappings: &[Id],
     ) -> Result<ReceiptReplay> {
         self.with_read_view(|| {
             let recorded = match view.as_mut() {
@@ -159,44 +174,26 @@ impl Archive {
             };
             let evaluator: String = recorded.field("evaluator")?;
             let query = recorded.field("original_query")?;
+            check_receipt_budget(&query)?;
             let head = recorded.one("snapshot")?;
             let historical = match view.as_mut() {
                 Some(view) => self.receipt_horizon_in(view, head)?,
                 None => self.local_receipt_horizon(head)?,
             };
-            let mut aliases = Equivalence::default();
-            let mut local = InventoryReader::materialized(self, &historical);
-            let encoding = manifest_encoding(&evaluator)?;
-            let mut verify_mapping = |mapping| match view.as_mut() {
-                Some(view) => self.verify_mapping_in(view, mapping, encoding),
-                None => self.verify_mapping_in(&mut local, mapping, encoding),
-            };
-            for mapping in mappings.iter().copied().collect::<BTreeSet<_>>() {
-                aliases.add(verify_mapping(mapping)?);
-            }
             let replay = rebuild_receipt(
                 self,
                 &historical,
                 head,
                 &query,
-                &evaluator,
                 &recorded,
                 &mut ReadInventory::default(),
+                Some(id),
             )?;
-            if !replay.matches(id, &aliases) {
-                // The evaluator can record an unresolved mapping as part of a valid receipt.
-                // Only verified mappings can establish a different receipt's identity.
-                for mapping in recorded.roles("mapping") {
-                    if let Ok(pairs) = verify_mapping(mapping) {
-                        aliases.add(pairs);
-                    }
-                }
-            }
             Ok(ReceiptReplay {
                 id,
                 head,
                 evaluator,
-                matches: replay.matches(id, &aliases),
+                matches: replay.matches(id),
                 recorded_standing: recorded.field("result")?,
                 replayed: replay.receipt,
             })
@@ -210,24 +207,10 @@ impl Archive {
         previous: Id,
         arguments: &[Id],
         current_at: Option<u64>,
-        format: Format,
-    ) -> Result<Reassessment> {
-        self.reassess_with_mappings(head, previous, arguments, &[], current_at, format)
-    }
-
-    /// Reassess with additional native format mappings in the selected inventory.
-    pub fn reassess_with_mappings(
-        &self,
-        head: Id,
-        previous: Id,
-        arguments: &[Id],
-        mappings: &[Id],
-        current_at: Option<u64>,
-        format: Format,
     ) -> Result<Reassessment> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let view = self.active_head(head)?;
-        let recorded = saved_assessment(self, &view, previous)?;
+        let view = self.inventory_reader(head)?;
+        let recorded = assessment_document(view.read(previous)?)?;
         let mut query: Query = recorded.field("original_query")?;
         check_receipt_budget(&query)?;
         let original: Receipt = recorded.field("original_transcript")?;
@@ -236,22 +219,10 @@ impl Archive {
                 query.arguments.push(argument);
             }
         }
-        for &mapping in mappings {
-            if !query.mappings.contains(&mapping) {
-                query.mappings.push(mapping);
-            }
-        }
         query.current_at = current_at.or(query.current_at);
-        let receipt = super::assess_for_evaluator(self, &view, &query, EVALUATOR_ID)?;
-        let id = deposit_receipt_for_evaluator(
-            self,
-            &view,
-            &query,
-            &receipt,
-            format,
-            EVALUATOR_ID,
-            Some(previous),
-        )?;
+        let mut assessment = super::assess_in(self, &view, &query, &mut ReadInventory::default())?;
+        let id = super::deposit_receipt_in(&view, &query, &mut assessment, Some(previous))?;
+        let receipt = assessment.receipt;
         let result = Reassessment {
             previous,
             previous_head: recorded.one("snapshot")?,

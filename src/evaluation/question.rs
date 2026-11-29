@@ -30,13 +30,15 @@ pub struct QuestionRecord {
     pub scope: String,
     pub text: Option<String>,
     pub links: Vec<Link>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_status: Option<String>,
     pub reported_standing: Option<Standing>,
     pub open_checks: BTreeSet<String>,
 }
 
 fn anchors(document: &Document, role: &str) -> bool {
     match document.kind {
-        Kind::Plan => role == "question",
+        Kind::Plan | Kind::Selection => role == "question",
         Kind::Claim => matches!(role, "question" | "plan"),
         Kind::Occurrence | Kind::Derivation => {
             matches!(role, "question" | "plan" | "context" | "occurrence")
@@ -181,7 +183,7 @@ impl QuestionWalk<'_> {
                 candidates_left,
             } => {
                 let mut candidates =
-                    index.candidates(&mut self.inventory, target, *candidates_left + 1)?;
+                    index.candidates(&self.inventory, target, *candidates_left + 1)?;
                 if candidates.len() > *candidates_left {
                     self.limited = true;
                     candidates.pop();
@@ -196,7 +198,7 @@ impl QuestionWalk<'_> {
                 .collect(),
         };
         let mut related = Vec::new();
-        for id in candidates.into_iter().filter(|id| id.format().is_some()) {
+        for id in candidates.into_iter().filter(|id| id.is_record()) {
             if self.load(id)? == RecordState::Readable {
                 let document = &self.documents[&id];
                 if filter(document)
@@ -227,7 +229,7 @@ impl QuestionWalk<'_> {
     fn claim_dependencies(&mut self, id: Id) -> Vec<Id> {
         let claims: Vec<_> = self.documents[&id]
             .roles("claim")
-            .filter(|id| id.format().is_some())
+            .filter(|id| id.is_record())
             .collect();
         claims
             .into_iter()
@@ -274,7 +276,7 @@ impl QuestionWalk<'_> {
                 if !self.consider_dependency(target) {
                     break;
                 }
-                if target.format().is_none() {
+                if !target.is_record() {
                     match self.blob_dependency(target) {
                         RecordState::Readable => {}
                         RecordState::Unexamined => self.limited = true,
@@ -346,10 +348,20 @@ fn question_report(
             let record: Option<Receipt> = (document.kind == Kind::Assessment)
                 .then(|| document.field("original_transcript").ok())
                 .flatten();
-            let text = ["title", "statement", "note", "predicate", "reason"]
-                .into_iter()
-                .find_map(|key| document.field(key).ok());
+            let text = super::finite_sets::display_claim(&document)
+                .or_else(|| super::science::RawChange::display_claim(&document))
+                .or_else(|| super::typed_outcome::display(&document))
+                .or_else(|| {
+                    ["title", "statement", "note", "predicate", "reason"]
+                        .into_iter()
+                        .find_map(|key| document.field(key).ok())
+                });
             QuestionRecord {
+                selection_status: if document.kind == Kind::Selection {
+                    document.field("status").ok()
+                } else {
+                    None
+                },
                 id: *id,
                 kind: document.kind,
                 subject: document.subject,
@@ -411,7 +423,7 @@ impl Archive {
 
     fn inspect_question(
         &self,
-        mut inventory: InventoryReader<'_>,
+        inventory: InventoryReader<'_>,
         question: Id,
         budget: usize,
         bytes: usize,
@@ -450,10 +462,7 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        profile::{PROFILE, PUBLIC, link},
-        wire::Format,
-    };
+    use crate::profile::{PROFILE, PUBLIC, link};
     use serde_json::json;
 
     #[test]
@@ -467,7 +476,7 @@ mod tests {
             json!({}),
             members.iter().map(|&id| link("evidence", id)).collect(),
         )?;
-        let question = archive.document(&document, Format::A, Id::blob(PUBLIC))?;
+        let question = archive.document(&document, Id::blob(PUBLIC))?;
         let snapshot = archive.snapshot("dependency budget", Default::default())?;
         let report = archive.question_view(&snapshot, question, 1)?;
         assert_eq!(report.unavailable_inputs, [members[0]].into());
@@ -486,7 +495,6 @@ mod tests {
         let acl = archive.blob(&policy, public)?;
         let question = archive.document(
             &Document::new(Kind::Question, "test question", "test", json!({}), vec![])?,
-            Format::A,
             acl,
         )?;
         let mut candidates = 0;
@@ -499,7 +507,6 @@ mod tests {
                     json!({}),
                     vec![link("question", question)],
                 )?,
-                Format::A,
                 acl,
             )?;
             candidates += archive.size(id)?;

@@ -1,5 +1,5 @@
-CREATE TABLE rep_search_schema(version INTEGER PRIMARY KEY CHECK(version=7));
-INSERT INTO rep_search_schema VALUES(7);
+CREATE TABLE rep_search_schema(version INTEGER PRIMARY KEY CHECK(version=8));
+INSERT INTO rep_search_schema VALUES(8);
 CREATE TABLE rep_search_revision(value INTEGER NOT NULL);
 INSERT INTO rep_search_revision VALUES(0);
 CREATE TABLE rep_search_heads(
@@ -80,3 +80,19 @@ BEGIN
     UPDATE rep_search_revision SET value=value+1;
     UPDATE rep_search_waiting SET ready=1 WHERE source=NEW.id;
 END;
+
+CREATE INDEX IF NOT EXISTS rep_search_media_passages
+    ON rep_search_passages(entry) WHERE semantic AND text='';
+CREATE TABLE IF NOT EXISTS rep_search_vector_progress(
+    head TEXT NOT NULL REFERENCES rep_search_heads(head) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    cursor INTEGER NOT NULL,
+    PRIMARY KEY(head,model)
+) WITHOUT ROWID;
+CREATE TRIGGER rep_search_witness_arrival
+    AFTER INSERT ON custody_pages
+    WHEN EXISTS(SELECT 1 FROM rep_search_waiting WHERE source='page/' || NEW.id AND NOT ready)
+    BEGIN
+        UPDATE rep_search_waiting SET ready=1 WHERE source='page/' || NEW.id;
+        UPDATE rep_search_revision SET value=value+1;
+    END;

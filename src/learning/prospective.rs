@@ -1,10 +1,182 @@
 use super::TrainingReview;
 use crate::{
-    profile::{Document, Kind},
-    wire::Id,
+    profile::{Document, Kind, TrainingAccess},
+    store::{Archive, Snapshot},
+    wire::{Id, MAX_BYTES},
 };
 use anyhow::{Context, Result, ensure};
-use std::collections::BTreeSet;
+use sha2::{Digest, Sha256};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet},
+};
+
+/// Index complete payloads by their advertised digest. A matching descriptor must still
+/// materialize successfully before it counts as a verified equivalent at the cutoff.
+#[derive(Default)]
+pub(super) struct CutoffPayloads {
+    descriptors: BTreeMap<String, Vec<Id>>,
+    padded_json_blobs: OnceCell<BTreeSet<Id>>,
+    json_descriptors: Vec<Id>,
+    json_values: OnceCell<BTreeSet<Id>>,
+}
+
+fn json_value_id(bytes: &[u8]) -> Option<Id> {
+    serde_json::from_slice::<serde::de::IgnoredAny>(bytes).ok()?;
+    Some(Id::blob(bytes.trim_ascii()))
+}
+
+// Either grant can establish prior exposure. This lookup only disqualifies examples.
+fn visible_at_cutoff(
+    store: &Archive,
+    before: &Snapshot,
+    id: Id,
+    access: &TrainingAccess<'_>,
+) -> Result<Vec<u8>> {
+    store
+        .resolve(before, id, "read")
+        .or_else(|_| store.resolve_for_training(before, id, access))
+}
+
+impl CutoffPayloads {
+    pub(super) fn load(store: &Archive, before: &Snapshot, access: &TrainingAccess<'_>) -> Self {
+        let mut index = Self::default();
+        for id in before.records() {
+            if let Ok(doc) =
+                store.read_with(id, |key| visible_at_cutoff(store, before, key, access))
+                && doc.is_chunk_descriptor()
+                && let Ok(digest) = doc.field::<String>("sha256")
+            {
+                index.descriptors.entry(digest).or_default().push(id);
+                if doc.subject == "application/json"
+                    && doc
+                        .field::<u64>("length")
+                        .is_ok_and(|n| n <= MAX_BYTES as u64)
+                {
+                    index.json_descriptors.push(id);
+                }
+            }
+        }
+        index
+    }
+
+    fn check_digest(
+        &self,
+        store: &Archive,
+        before: &Snapshot,
+        access: &TrainingAccess<'_>,
+        digest: &str,
+    ) -> Result<()> {
+        let Some(candidates) = self.descriptors.get(digest) else {
+            return Ok(());
+        };
+        for &id in candidates {
+            let verified = store.read_for_training(before, id, access).and_then(|doc| {
+                doc.materialize(u64::MAX, std::io::sink(), |chunk| {
+                    store.resolve_for_training(before, chunk, access)
+                })
+            });
+            if verified.is_ok() {
+                anyhow::bail!("outcome evidence visible at the feature cutoff");
+            }
+        }
+        anyhow::bail!("equivalent outcome payload unavailable at the feature cutoff")
+    }
+
+    /// Compact JSON already has its blob ID in the inventory. Only padded
+    /// representations need an additional lookup key for this cutoff.
+    fn padded_json_blobs(
+        &self,
+        store: &Archive,
+        before: &Snapshot,
+        access: &TrainingAccess<'_>,
+    ) -> &BTreeSet<Id> {
+        self.padded_json_blobs.get_or_init(|| {
+            before
+                .objects
+                .iter()
+                .filter(|id| !id.is_record())
+                .filter_map(|&id| {
+                    let bytes = visible_at_cutoff(store, before, id, access).ok()?;
+                    if bytes.trim_ascii().len() == bytes.len() {
+                        return None;
+                    }
+                    json_value_id(&bytes)
+                })
+                .collect()
+        })
+    }
+
+    fn check_json_descriptors(
+        &self,
+        store: &Archive,
+        before: &Snapshot,
+        access: &TrainingAccess<'_>,
+        value: Id,
+    ) -> Result<()> {
+        let values = self.json_values.get_or_init(|| {
+            self.json_descriptors
+                .iter()
+                .filter_map(|&id| {
+                    let mut bytes = Vec::new();
+                    let resolve = |key| visible_at_cutoff(store, before, key, access);
+                    store
+                        .read_with(id, resolve)
+                        .ok()?
+                        .materialize(MAX_BYTES as u64, &mut bytes, resolve)
+                        .ok()?;
+                    json_value_id(&bytes)
+                })
+                .collect()
+        });
+        ensure!(
+            !values.contains(&value),
+            "outcome evidence visible at the feature cutoff"
+        );
+        Ok(())
+    }
+
+    fn check_descriptor(
+        &self,
+        store: &Archive,
+        before: &Snapshot,
+        historical: &Snapshot,
+        access: &TrainingAccess<'_>,
+        descriptor: &Document,
+    ) -> Result<()> {
+        let length: u64 = descriptor.field("length")?;
+        let resolve = |chunk| store.resolve_for_training(historical, chunk, access);
+        if length <= MAX_BYTES as u64 {
+            // A payload that fits in a single archive object may also have been deposited raw.
+            let mut bytes = Vec::new();
+            descriptor.materialize(length, &mut bytes, resolve)?;
+            ensure!(
+                !before.objects.contains(&Id::blob(&bytes)),
+                "outcome evidence visible at the feature cutoff"
+            );
+            if descriptor.subject == "application/json"
+                && let Some(inner) = json_value_id(&bytes)
+            {
+                ensure!(
+                    !before.objects.contains(&inner)
+                        && !self
+                            .padded_json_blobs(store, before, access)
+                            .contains(&inner),
+                    "outcome evidence visible at the feature cutoff"
+                );
+                self.check_json_descriptors(store, before, access, inner)?;
+            }
+        } else {
+            descriptor.materialize(length, std::io::sink(), resolve)?;
+        }
+        self.check_digest(
+            store,
+            before,
+            access,
+            &descriptor.field::<String>("sha256")?,
+        )
+    }
+}
 
 pub(super) fn witnesses(
     review: &TrainingReview<'_>,
@@ -15,10 +187,10 @@ pub(super) fn witnesses(
         store,
         before,
         request,
-        aliases,
         trust,
         historical,
         access,
+        cutoff_payloads,
         ..
     } = review;
     let Some(plan) = request.forecast_plan else {
@@ -42,14 +214,14 @@ pub(super) fn witnesses(
             witness.kind == Kind::Occurrence
                 && witness.subject == receipt.subject
                 && witness.scope == receipt.scope
-                && aliases.equivalent(witness.one("plan")?, plan)
+                && witness.one("plan")? == plan
                 && witness.one("feature-cutoff")? == request.feature_cutoff
                 && witness.field::<bool>("concealed")?
                 && witness.field::<u64>("sealed")? < witness.field::<u64>("released")?,
             "missing controlled pre-outcome cutoff"
         );
         let signature = trust
-            .signatures(aliases, witness_id, &witness.scope, "release")
+            .signatures(witness_id, &witness.scope, "release")
             .into_iter()
             .find(|id| store.resolve_for_training(historical, *id, access).is_ok())
             .context("no admitted release signature at the receipt horizon")?;
@@ -63,16 +235,34 @@ pub(super) fn witnesses(
                 continue;
             }
             ensure!(
-                !aliases.intersects(outcome, &before.objects),
+                !before.objects.contains(&outcome),
                 "outcome evidence visible at the feature cutoff"
             );
             ensure!(
                 historical.objects.contains(&outcome),
                 "declared outcome evidence unavailable at the receipt horizon"
             );
-            if outcome.format().is_some() {
+            if outcome.is_record() {
                 let evidence = store.read_for_training(historical, outcome, access)?;
-                outcomes.extend(evidence.outcome_inputs());
+                if evidence.is_chunk_descriptor() {
+                    cutoff_payloads
+                        .check_descriptor(store, before, historical, access, &evidence)?;
+                } else {
+                    outcomes.extend(evidence.outcome_inputs());
+                }
+            } else if !cutoff_payloads.descriptors.is_empty() {
+                let bytes = store.resolve_for_training(historical, outcome, access)?;
+                cutoff_payloads.check_digest(
+                    store,
+                    before,
+                    access,
+                    &hex::encode(Sha256::digest(&bytes)),
+                )?;
+                if !cutoff_payloads.json_descriptors.is_empty()
+                    && let Some(value) = json_value_id(&bytes)
+                {
+                    cutoff_payloads.check_json_descriptors(store, before, access, value)?;
+                }
             }
         }
         witnesses.insert(signature);

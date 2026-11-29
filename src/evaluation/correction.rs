@@ -1,17 +1,9 @@
 use crate::{
-    migration::Equivalence,
     profile::{Document, Kind},
     wire::Id,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WithdrawalRules {
-    ScopeOnly,
-    FirstScoped,
-    Scoped,
-}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MeasurementUse<'a> {
@@ -20,35 +12,77 @@ pub(crate) struct MeasurementUse<'a> {
 }
 
 impl<'a> MeasurementUse<'a> {
-    pub(crate) fn from_reading(reading: &'a Document, rules: WithdrawalRules) -> Self {
+    /// Read the optional coordinates carried by a measurement or a historical disclosure.
+    pub(crate) fn coordinates(
+        mode: Option<&'a serde_json::Value>,
+        event: Option<&serde_json::Value>,
+    ) -> Result<Self> {
+        Ok(Self {
+            mode: mode
+                .map(|value| value.as_str().context("invalid measurement mode"))
+                .transpose()?,
+            event: event
+                .map(|value| value.as_i64().context("invalid measurement event"))
+                .transpose()?,
+        })
+    }
+
+    pub(crate) fn bind(self, fields: &mut serde_json::Value) {
+        if let Some(mode) = self.mode {
+            fields["mode"] = mode.into();
+        }
+        if let Some(event) = self.event {
+            fields["event"] = event.into();
+        }
+    }
+
+    pub(crate) fn from_reading(reading: &'a Document) -> Self {
         let mode = reading.fields.get("mode").and_then(|v| v.as_str());
         Self {
-            // The first scoped evaluator treated an empty direct reading as missing.
-            mode: mode.filter(|mode| rules != WithdrawalRules::FirstScoped || !mode.is_empty()),
+            mode,
             event: reading.fields.get("event").and_then(|v| v.as_i64()),
+        }
+    }
+
+    pub(super) fn from_claim(claim: &'a Document) -> Self {
+        match claim
+            .fields
+            .get("predicate")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("above" | "within" | "score-above" | "score-within" | "raw-change-above") => {
+                Self::from_reading(claim)
+            }
+            _ => Self::default(),
         }
     }
 
     pub(crate) fn for_argument(
         argument: &Document,
-        reading: impl FnOnce(Id) -> Option<&'a Document>,
-        rules: WithdrawalRules,
+        lookup: impl FnOnce(Id) -> Option<&'a Document>,
     ) -> Option<Self> {
-        match argument
-            .fields
-            .get("method")
-            .and_then(serde_json::Value::as_str)
-        {
-            Some("recorded-difference" | "simultaneous-bounds") => Some(
-                argument
-                    .roles("reading")
-                    .next()
-                    .and_then(reading)
-                    .map(|doc| Self::from_reading(doc, rules))
-                    .unwrap_or_default(),
-            ),
-            _ => None,
-        }
+        let role = match argument.fields.get("method")?.as_str()? {
+            "recorded-difference" | "simultaneous-bounds" => "reading",
+            "certified-hull" => "projection",
+            // Forwarding binds the same claim. A restriction on the original
+            // reading alone does not establish the scope of a new use.
+            "delegated" => {
+                return argument
+                    .one("claim")
+                    .ok()
+                    .and_then(lookup)
+                    .map(Self::from_claim);
+            }
+            _ => return None,
+        };
+        Some(
+            argument
+                .roles(role)
+                .next()
+                .and_then(lookup)
+                .map(Self::from_reading)
+                .unwrap_or_default(),
+        )
     }
 
     pub(super) fn measured(mode: &'a str, event: i64) -> Self {
@@ -95,33 +129,21 @@ impl<'a> Notice<'a> {
         self.0.roles("target")
     }
 
-    pub(crate) fn target_endpoints(self, aliases: &Equivalence) -> BTreeSet<Id> {
-        self.targets().flat_map(|id| aliases.members(id)).collect()
+    pub(crate) fn target_endpoints(self) -> BTreeSet<Id> {
+        self.targets().collect()
     }
 
     pub(crate) fn matching_targets(
         self,
-        aliases: &'a Equivalence,
         premises: &'a BTreeSet<Id>,
     ) -> impl Iterator<Item = Id> + 'a {
-        self.targets()
-            .filter(move |&id| touches(id, aliases, premises))
-    }
-
-    // Delegated receipts also depend on links in later notices outside the
-    // direct target role, such as a calibration link.
-    pub(super) fn refers_to(self, aliases: &Equivalence, premises: &BTreeSet<Id>) -> bool {
-        self.0
-            .inputs
-            .iter()
-            .any(|link| touches(link.target, aliases, premises))
+        self.targets().filter(move |&id| premises.contains(&id))
     }
 
     pub(crate) fn withdrawal(
         self,
         scope: &str,
         measurement: MeasurementUse<'_>,
-        rules: WithdrawalRules,
     ) -> WithdrawalApplicability {
         if !self.in_scope(scope) {
             return WithdrawalApplicability::Excluded;
@@ -150,9 +172,6 @@ impl<'a> Notice<'a> {
 
         use WithdrawalApplicability::{Applies, Excluded, Unknown};
         match (mode, interval) {
-            (Err(error), _) | (_, Err(error)) if rules == WithdrawalRules::FirstScoped => {
-                Unknown(error)
-            }
             (Ok(Some(required)), _) if measurement.outside_mode(required) => Excluded,
             (_, Ok(Some(bounds))) if measurement.outside_interval(bounds) => Excluded,
             (Err(error), _) | (_, Err(error)) => Unknown(error),
@@ -172,7 +191,7 @@ impl<'a> Notice<'a> {
         measurement: MeasurementUse<'_>,
     ) -> bool {
         matches!(
-            self.withdrawal(scope, measurement, WithdrawalRules::Scoped),
+            self.withdrawal(scope, measurement),
             WithdrawalApplicability::Excluded
         )
     }
@@ -182,16 +201,22 @@ impl<'a> Notice<'a> {
         scope: &str,
         measurement: MeasurementUse<'_>,
     ) -> Result<bool> {
-        // Receipt replay checks the interval before scope, and only reads the
-        // mode when this calibration notice has the requested scope.
-        let interval = self.0.field("interval")?;
-        Ok(self.in_scope(scope)
-            && !measurement.outside_mode(&self.0.field::<String>("mode")?)
-            && !measurement.outside_interval(interval))
+        // Historical replay reads the notice interval even when the scope differs.
+        let interval = self.0.field::<[i64; 2]>("interval")?;
+        if !self.in_scope(scope) {
+            return Ok(false);
+        }
+        let mode = self.0.field::<String>("mode")?;
+        ensure!(
+            !mode.is_empty() && interval[0] <= interval[1],
+            "invalid calibration correction scope"
+        );
+        Ok(!measurement.outside_mode(&mode) && !measurement.outside_interval(interval))
     }
 
-    pub(crate) fn calibration_evidence<'b>(
+    pub(crate) fn calibration_evidence<'b, 'm>(
         self,
+        uses: impl IntoIterator<Item = (Id, MeasurementUse<'m>)>,
         read: impl FnOnce(Id) -> Result<&'b Document>,
     ) -> Result<Id> {
         let id = self.0.one("evidence")?;
@@ -204,6 +229,35 @@ impl<'a> Notice<'a> {
                 && report.field::<i64>("bias")? == self.0.field::<i64>("bias")?,
             "notice evidence disagrees"
         );
+        let reported: BTreeSet<_> = report.roles("calibration").collect();
+        let limits = self.calibration_limits()?;
+        if report.fields.contains_key("mode") {
+            ensure!(
+                report.field::<String>("mode")? == limits.mode,
+                "laboratory report does not cover the correction mode"
+            );
+        }
+        let window = report
+            .fields
+            .get("interval")
+            .map(|_| report.field::<[i64; 2]>("interval"))
+            .transpose()?;
+        for (calibration, measurement) in uses {
+            ensure!(
+                reported.is_empty() || reported.contains(&calibration),
+                "laboratory report names a different calibration"
+            );
+            if let Some([first, last]) = window {
+                // Without a recorded event, the report must cover every possible use of this notice.
+                let [start, end] = measurement
+                    .event
+                    .map_or(limits.interval, |event| [event, event]);
+                ensure!(
+                    first <= start && end <= last,
+                    "laboratory report does not cover the measurement interval"
+                );
+            }
+        }
         Ok(id)
     }
 
@@ -260,8 +314,7 @@ impl<'a> LinkedCalibrationNotice<'a> {
         use WithdrawalApplicability::{Applies, Excluded, Unknown};
         let scope = &self.notice.0.scope;
         if self.withdrawal {
-            self.notice
-                .withdrawal(scope, measurement, WithdrawalRules::Scoped)
+            self.notice.withdrawal(scope, measurement)
         } else {
             match self.notice.calibration_limits() {
                 Ok(limits) if limits.mode.is_empty() || limits.interval[0] > limits.interval[1] => {
@@ -279,8 +332,9 @@ impl<'a> LinkedCalibrationNotice<'a> {
         }
     }
 
-    pub(crate) fn verify_evidence<'b>(
+    pub(crate) fn verify_evidence<'b, 'm>(
         &self,
+        measurements: impl IntoIterator<Item = MeasurementUse<'m>>,
         read: impl FnOnce(Id) -> Result<&'b Document>,
     ) -> Result<Option<Id>> {
         if self.withdrawal {
@@ -290,7 +344,9 @@ impl<'a> LinkedCalibrationNotice<'a> {
             );
             Ok(None)
         } else {
-            self.notice.calibration_evidence(read).map(Some)
+            self.notice
+                .calibration_evidence(measurements.into_iter().map(|m| (self.source, m)), read)
+                .map(Some)
         }
     }
 }
@@ -306,10 +362,6 @@ pub(super) fn require_micrometres(doc: &Document) -> Result<()> {
     Ok(())
 }
 
-fn touches(id: Id, aliases: &Equivalence, premises: &BTreeSet<Id>) -> bool {
-    aliases.intersects(id, premises)
-}
-
 pub(crate) struct CalibrationLimits<'a> {
     notice: Notice<'a>,
     mode: String,
@@ -318,7 +370,7 @@ pub(crate) struct CalibrationLimits<'a> {
 
 impl CalibrationLimits<'_> {
     pub(crate) fn excludes(&self, document: &Document) -> bool {
-        let measurement = MeasurementUse::from_reading(document, WithdrawalRules::Scoped);
+        let measurement = MeasurementUse::from_reading(document);
         !self.notice.in_scope(&document.scope)
             || measurement.outside_mode(&self.mode)
             || document
@@ -335,6 +387,15 @@ impl CalibrationLimits<'_> {
 pub(crate) struct WithdrawalChecks(BTreeMap<Id, BTreeMap<Id, bool>>);
 
 impl WithdrawalChecks {
+    pub(super) fn record_calibration(&mut self, notice: Id, calibration: Id, applies: bool) {
+        let applicability = if applies {
+            WithdrawalApplicability::Applies
+        } else {
+            WithdrawalApplicability::Excluded
+        };
+        self.record(notice, &[calibration], &applicability);
+    }
+
     pub(super) fn record(
         &mut self,
         notice: Id,

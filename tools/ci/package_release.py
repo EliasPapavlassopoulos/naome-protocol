@@ -16,7 +16,11 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 PUBLISHED_PROFILES = {
     "profile": "1:1:c91fd687d45f55db9c11a22a020a0831921402bc455016fcb876eda782f5e851",
-    "measurement_profile": "1:1:96598e90cbf5bdeb629b3034fb6412b0e246c77d518f5012c8433cb2db232a87",
+    "measurement_profile": "1:1:4cc4186304700f17de71970c103911736ddee7161fa78ceb0f492cff6aef18df",
+}
+PUBLISHED_SELECTORS = {
+    "table-rows": "1:1:49a594498e3efaf7158afb0ed6c3b2914fa9cbc80cf7abff242f2e8fa840fb24",
+    "instrument-time": "1:1:bf1727a1ec0ff02dfa411f622a8fbb7945e3479a2569703c3e688c8b1f7ecaa8",
 }
 
 
@@ -60,7 +64,7 @@ def verify_research_handoff(run):
 
     current = run("--db", origin, "snapshot", "release correction review")
     transfer_paged(run, current, "corrected-research", receiver, sender=origin)
-    impact = run("--db", receiver, "impact", current, study["N"], "--mapping", study["mapping"])
+    impact = run("--db", receiver, "impact", current, study["N"])
     affected = {item for ids in impact["by_kind"].values() for item in ids}
     if not set(fixture["labels"]) <= affected:
         raise ValueError("received correction did not route original labels")
@@ -97,6 +101,12 @@ def verify(nao, directory, version):
     for name, expected in PUBLISHED_PROFILES.items():
         if capabilities[name] != expected:
             raise ValueError(f"packaged executable changed the published {name} identifier")
+
+    for name, expected in PUBLISHED_SELECTORS.items():
+        definition = (directory / "spec" / "kits" / f"{name}.txt").read_bytes()
+        actual = "1:1:" + hashlib.sha256(b"REP-blob\0" + definition).hexdigest()
+        if actual != expected or capabilities["selector_profiles"][name] != expected:
+            raise ValueError(f"packaged selector definition or binding changed for {name}")
 
     reading = "Kalibrierung bei 80 µm\n".encode()
     (directory / "Messung µ.txt").write_bytes(reading)
@@ -148,11 +158,6 @@ def verify(nao, directory, version):
     result = run(*receiver, "review", "sources.json", object_id, "--corrections", "--receipt")
     assert result["report"]["standing"] == "outside"
     assert run(*receiver, "receipt", result["receipt"])["heads"] == [tip]
-
-    source_bytes = (directory / "evidence.sqlite").read_bytes()
-    run("migrate-archive", "evidence.sqlite", "converted.sqlite")
-    assert (directory / "evidence.sqlite").read_bytes() == source_bytes
-    assert run("--db", "converted.sqlite", "migrated-head", head) == head
 
     key_directory = directory / "key check"
     key_directory.mkdir()

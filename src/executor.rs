@@ -1,5 +1,5 @@
 use crate::{
-    profile::{Kind, verify_attestation},
+    profile::{Kind, RESEARCH_POLICY, verify_attestation},
     store::{Archive, Snapshot},
     wire::Id,
 };
@@ -79,7 +79,7 @@ impl Archive {
             r.authority,
             &a.scope,
             "executor",
-            "research-policy-1",
+            RESEARCH_POLICY,
             keys,
         )?;
         let [begin, end]: [u64; 2] = a.field("valid")?;
@@ -104,7 +104,6 @@ impl Archive {
             |row| row.get(0),
         )?;
         ensure!(!revoked, "authority revoked");
-        initialize_attempt_spend(&tx)?;
         let mut spent = tx.prepare_cached(
             "SELECT spent FROM rep_attempt_spend WHERE authority=? AND resource=?",
         )?;
@@ -172,7 +171,7 @@ impl Archive {
             occurrence,
             &d.scope,
             "readback",
-            "research-policy-1",
+            RESEARCH_POLICY,
             keys,
         )?;
         let state: String = d.field("execution")?;
@@ -194,35 +193,4 @@ impl Archive {
         }
         Ok(())
     }
-}
-
-// Build the aggregate once from the authoritative attempts. SQLite maintains it
-// for every new attempt, including writes made by older CLI versions.
-fn initialize_attempt_spend(tx: &Transaction<'_>) -> Result<()> {
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='rep_attempt_spend')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        tx.execute_batch(
-            "CREATE TABLE rep_attempt_spend(
-                authority TEXT NOT NULL,
-                resource TEXT NOT NULL,
-                spent INTEGER NOT NULL CHECK(typeof(spent)='integer' AND spent>=0),
-                PRIMARY KEY(authority,resource)
-             ) WITHOUT ROWID;
-             INSERT INTO rep_attempt_spend
-                SELECT json_extract(CAST(request AS TEXT),'$.authority'),cost.key,sum(cost.value)
-                FROM attempts,json_each(CAST(request AS TEXT),'$.costs') AS cost
-                GROUP BY 1,2;
-             CREATE TRIGGER rep_attempt_spend_insert AFTER INSERT ON attempts BEGIN
-                INSERT INTO rep_attempt_spend
-                  SELECT json_extract(CAST(NEW.request AS TEXT),'$.authority'),cost.key,cost.value
-                  FROM json_each(CAST(NEW.request AS TEXT),'$.costs') AS cost WHERE true
-                  ON CONFLICT(authority,resource) DO UPDATE SET spent=spent+excluded.spent;
-             END;",
-        )?;
-    }
-    Ok(())
 }

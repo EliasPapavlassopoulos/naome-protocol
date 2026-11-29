@@ -1,3 +1,4 @@
+mod argument_evidence;
 pub(crate) mod calibration_identity;
 pub(crate) mod correction;
 pub(crate) mod dependency_correction;
@@ -9,12 +10,16 @@ mod measurement;
 pub(crate) mod notice_coverage;
 mod question;
 mod replay;
-mod rules;
+mod reviewed_warrant;
+mod typed_outcome;
+
+mod finite_sets;
 mod science;
+#[cfg(feature = "cli")]
+pub(crate) use argument_evidence::argument_methods;
+pub use argument_evidence::{ArgumentEvidence, SourceUse, WarrantBasis};
 use calibration_identity::CalibrationIdentities;
-use correction::{
-    MeasurementUse, Notice, WithdrawalApplicability, WithdrawalChecks, WithdrawalRules,
-};
+use correction::{MeasurementUse, Notice, WithdrawalApplicability, WithdrawalChecks};
 use dependency_correction::{
     CorrectionImpact, DependencyCorrection, admitted_corrections, correction_keys,
 };
@@ -24,20 +29,24 @@ use measurement::Predicate;
 pub use question::{QuestionRecord, QuestionView};
 pub(crate) use replay::rebuild_receipt;
 pub use replay::{Reassessment, ReceiptReplay};
-use rules::EvaluatorRules;
-#[cfg(feature = "cli")]
-pub(crate) use rules::replay_evaluator_ids;
-pub(crate) use rules::{EVALUATOR_ID, manifest_encoding};
-#[cfg(feature = "cli")]
-pub(crate) use rules::{FIXTURE_EVALUATOR_ID, V0_1_0_EVALUATOR_ID};
+pub(crate) use reviewed_warrant::ReviewDependencies;
+pub use reviewed_warrant::WarrantReview;
+
+pub(crate) const EVALUATOR_ID: &str = "rep-rust-rules";
+pub(crate) fn require_evaluator(evaluator: &str) -> Result<()> {
+    ensure!(evaluator == EVALUATOR_ID, "unsupported receipt evaluator");
+    Ok(())
+}
+fn check_only(predicate: &str) -> bool {
+    matches!(predicate, "score-above" | "score-within")
+}
 
 use crate::{
-    migration::Equivalence,
-    profile::{Document, Kind, PUBLIC, link},
-    store::{Archive, ManifestEncoding, Snapshot},
-    wire::{Format, Id},
+    profile::{Document, Kind, RESEARCH_POLICY, link},
+    store::{Archive, ByteBudget, InventoryReader, Snapshot},
+    wire::Id,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,12 +71,15 @@ pub enum Standing {
     Contested,
 }
 impl Standing {
-    fn both(pro: bool, con: bool) -> Self {
-        match (pro, con) {
-            (true, true) => Self::Contested,
-            (true, false) => Self::Supported,
-            (false, true) => Self::Refuted,
-            _ => Self::Unresolved,
+    fn combine_evidence(self, other: Self) -> Self {
+        use Standing::*;
+        match (self, other) {
+            (Contested, _) | (_, Contested) | (Supported, Refuted) | (Refuted, Supported) => {
+                Contested
+            }
+            (Unresolved, result) | (result, Unresolved) => result,
+            (Supported, Supported) => Supported,
+            (Refuted, Refuted) => Refuted,
         }
     }
 }
@@ -91,8 +103,6 @@ pub struct Query {
     #[serde(default = "default_byte_limit")]
     pub byte_limit: usize,
     #[serde(default)]
-    pub mappings: Vec<Id>,
-    #[serde(default)]
     pub previous_receipts: Vec<Id>,
     /// Require a notice to apply or establish a signed withdrawal’s inapplicability.
     #[serde(default)]
@@ -100,19 +110,21 @@ pub struct Query {
     #[serde(default)]
     pub current_at: Option<u64>,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Serialize, Deserialize)]
 pub struct Check {
     pub test: String,
     pub status: Status,
     pub basis: String,
     pub inputs: Vec<Id>,
 }
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Receipt {
     pub checks: Vec<Check>,
     pub result: Option<Standing>,
     pub horizon_complete: bool,
     pub branches: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argument_evidence: Vec<ArgumentEvidence>,
     pub obligations: BTreeSet<String>,
     pub dependencies: BTreeSet<Id>,
     pub visible_notices: BTreeSet<Id>,
@@ -125,33 +137,14 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_search: Option<NoticeSearch>,
 }
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct NoticeSearch {
     pub complete: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub classified_occurrences: Option<BTreeMap<Id, Id>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classified_records: Option<BTreeMap<Id, Id>>,
     pub unresolved_records: BTreeSet<Id>,
 }
 impl Receipt {
-    // The existing evaluator could also match a named signed test when a
-    // historical query listed a non-notice ID in required_notices.
-    fn legacy_excludes_non_notice(&self, endpoints: &BTreeSet<Id>) -> bool {
-        let mut checks = self
-            .checks
-            .iter()
-            .filter(|check| {
-                check.test == WITHDRAWAL_APPLICABILITY
-                    && check
-                        .inputs
-                        .first()
-                        .is_some_and(|id| endpoints.contains(id))
-            })
-            .peekable();
-        checks.peek().is_some() && checks.all(|check| check.status == Status::NotApplicable)
-    }
-
     pub(crate) fn check(&mut self, name: &str, status: Status, basis: &str, ids: &[Id]) {
         self.dependencies.extend(ids);
         self.checks.push(Check {
@@ -166,19 +159,19 @@ impl Receipt {
         self.obligations.insert(reason.into());
     }
 }
-pub struct Evaluation<'a> {
+pub type Evaluation<'a> = EvaluationContext<'a, 'a>;
+
+pub struct EvaluationContext<'a, 'db> {
     store: &'a Archive,
-    s: &'a Snapshot,
+    horizon: &'a InventoryReader<'db>,
     inventory: &'a ReadInventory,
-    aliases: Equivalence,
     policy: Document,
-    manifest_encoding: ManifestEncoding,
-    withdrawal_rules: WithdrawalRules,
+    policy_id: Id,
     calibration_identities: CalibrationIdentities,
-    input_corrections: bool,
     scoped_corrections: bool,
+    argument_budget: usize,
 }
-impl Evaluation<'_> {
+impl<'db> EvaluationContext<'_, 'db> {
     fn doc(&self, id: Id, kind: Kind) -> Result<&Document> {
         let d = self
             .inventory
@@ -188,12 +181,11 @@ impl Evaluation<'_> {
         ensure!(d.kind == kind, "wrong input kind");
         Ok(d)
     }
-    fn evidence_view(&self) -> EvidenceView<'_> {
+    fn evidence_view(&self) -> EvidenceView<'_, 'db> {
         EvidenceView {
             store: self.store,
-            snapshot: self.s,
+            horizon: self.horizon,
             inventory: self.inventory,
-            aliases: &self.aliases,
         }
     }
     fn signed(&self, id: Id, scope: &str, role: &str) -> Result<Id> {
@@ -214,16 +206,14 @@ impl Evaluation<'_> {
         let mut open = false;
         for &id in &self.inventory.notices {
             let n = &self.inventory.documents[&id];
-            if (self.input_corrections || self.scoped_corrections)
-                && DependencyCorrection::is_correction(n)
-            {
+            if self.scoped_corrections && DependencyCorrection::is_correction(n) {
                 continue;
             }
             let notice = Notice(n);
             if !notice.in_scope(scope) {
                 continue;
             }
-            let targets: Vec<_> = notice.matching_targets(&self.aliases, premises).collect();
+            let targets: Vec<_> = notice.matching_targets(premises).collect();
             if targets.is_empty() {
                 continue;
             }
@@ -239,14 +229,10 @@ impl Evaluation<'_> {
             let reason: String = n.field("reason")?;
             ensure!(!reason.is_empty(), "missing notice reason");
             let action: String = n.field("action")?;
-            if self.withdrawal_rules != WithdrawalRules::ScopeOnly && action == "withdraw" {
+            if action == "withdraw" {
                 let mut inputs = vec![id, signature];
-                if self.withdrawal_rules != WithdrawalRules::FirstScoped {
-                    // Identify the targets checked for this use, including when only some
-                    // targets of a notice occur in the warrant.
-                    inputs.extend(targets.iter().copied());
-                }
-                let applicability = notice.withdrawal(scope, measurement, self.withdrawal_rules);
+                inputs.extend(targets.iter().copied());
+                let applicability = notice.withdrawal(scope, measurement);
                 withdrawals.record(id, &targets, &applicability);
                 match applicability {
                     WithdrawalApplicability::Applies => {}
@@ -279,7 +265,13 @@ impl Evaluation<'_> {
         }
         Ok(open)
     }
-    fn signed_tests(&self, c: &Document, a: &Document, out: &mut Receipt) -> Result<Vec<Standing>> {
+    fn signed_tests(
+        &self,
+        c: &Document,
+        a: &Document,
+        out: &mut Receipt,
+        proof: &mut ArgumentEvidence,
+    ) -> Result<Vec<Standing>> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Rule {
@@ -316,6 +308,12 @@ impl Evaluation<'_> {
                 outcomes.insert(test.clone(), status).is_none(),
                 "ambiguous test inputs"
             );
+            if status == Status::Pass && rule.scientific.contains(&test) {
+                let cited = proof.signed_sources(id, d, self);
+                if rule.required.contains(&test) && cited.is_empty() {
+                    proof.uncited_required_tests.insert(test.clone());
+                }
+            }
             out.check(
                 &test,
                 status,
@@ -368,13 +366,26 @@ impl Evaluation<'_> {
         &self,
         c: &Document,
         a: &Document,
-        id: Id,
+        proof: &mut ArgumentEvidence,
         out: &mut Receipt,
         withdrawals: &mut WithdrawalChecks,
+        pending_cases: &BTreeSet<Id>,
     ) -> Result<Vec<Standing>> {
-        match a.field::<String>("method")?.as_str() {
-            "simultaneous-bounds" => self.measurement(c, a, out, withdrawals),
-            "signed-tests" => self.signed_tests(c, a, out),
+        let id = proof.argument;
+        let method: String = a.field("method")?;
+        self.check_claim_bindings(&method, c, a)?;
+        match method.as_str() {
+            "simultaneous-bounds" => {
+                let result = self.measurement(c, a, out, withdrawals)?;
+                for edge in &a.inputs {
+                    if edge.role != "claim" {
+                        proof.cite(id, edge.target);
+                    }
+                }
+                Ok(result)
+            }
+            "signed-tests" => self.signed_tests(c, a, out, proof),
+            reviewed_warrant::METHOD => self.reviewed_warrant(c, a, proof, out, pending_cases),
             "typed-outcome" => {
                 ensure!(
                     c.field::<String>("predicate")? == "training-target",
@@ -390,8 +401,8 @@ impl Evaluation<'_> {
                         && outcome.one("target-profile")? == profile_id,
                     "typed outcome differs in subject, scope or profile"
                 );
-                let target: crate::training_target::TrainingTarget = outcome.field("target")?;
-                target.check(profile, outcome)?;
+                let target =
+                    crate::training_target::AttestedTarget::from_occurrence(profile, outcome)?;
                 let signature = self.signed(outcome_id, &c.scope, "outcome")?;
                 out.check(
                     "typed outcome",
@@ -399,6 +410,10 @@ impl Evaluation<'_> {
                     "profile-checked target attested by an admitted issuer",
                     &[id, profile_id, outcome_id, signature],
                 );
+                proof.cite(id, outcome_id);
+                for source in outcome.roles("variant-source") {
+                    proof.cite(outcome_id, source);
+                }
                 out.branches.push(json!({"training_target":target}));
                 Ok(vec![Standing::Supported])
             }
@@ -417,8 +432,13 @@ impl Evaluation<'_> {
                 let hull = p.field::<[i64; 2]>("hull")?;
                 ensure!(hull[0] <= hull[1], "empty certified hull");
                 let score = Predicate::from_claim(c)?.score(hull);
-                out.branches.push(json!({"hull":hull,"score":score}));
-                if c.field::<String>("predicate")?.starts_with("score-") {
+                proof.cite(id, p_id);
+                let coordinates =
+                    MeasurementUse::coordinates(p.fields.get("mode"), p.fields.get("event"))?;
+                let mut branch = json!({"hull":hull,"score":score});
+                coordinates.bind(&mut branch);
+                out.branches.push(branch);
+                if check_only(&c.field::<String>("predicate")?) {
                     out.check(
                         "certified hull score",
                         score,
@@ -444,6 +464,9 @@ impl Evaluation<'_> {
                         && r.field::<String>("predicate")? == c.field::<String>("predicate")?,
                     "delegated receipt target mismatch"
                 );
+                if r.fields.contains_key("evaluator") {
+                    require_evaluator(&r.field::<String>("evaluator")?)?;
+                }
                 let sig = self.signed(original, &c.scope, "assessor")?;
                 out.check(
                     "delegated result",
@@ -452,33 +475,36 @@ impl Evaluation<'_> {
                     &[id, original, sig],
                 );
                 let horizon = r.one("snapshot")?;
-                let original_view =
-                    self.store
-                        .linked_snapshot(self.s, horizon, self.manifest_encoding)?;
+                let original_view = self.store.linked_snapshot_in(self.horizon, horizon)?;
                 ensure!(
-                    original_view.objects.is_subset(&self.s.objects),
+                    self.horizon.covers(&original_view)?,
                     "delegated inventory is unavailable"
                 );
                 let lineage =
-                    self.store
-                        .explain(self.s, &[original], "read", self.s.objects.len(), 48);
+                    self.horizon
+                        .explain(&[original], "read", self.horizon.member_count(), 48);
                 ensure!(
                     lineage.frontier.is_empty(),
                     "delegated dependencies are incomplete"
                 );
-                for (notice_id, n) in &self.inventory.documents {
-                    if n.kind == Kind::Notice
-                        && !((self.input_corrections || self.scoped_corrections)
-                            && DependencyCorrection::is_correction(n))
-                        && !original_view.objects.contains(notice_id)
-                        && Notice(n).refers_to(&self.aliases, &lineage.visited)
-                    {
-                        bail!("delegated receipt requires reassessment after a later notice");
-                    }
+                let transcript = r
+                    .fields
+                    .get("original_transcript")
+                    .map(Receipt::deserialize)
+                    .transpose()?;
+                if self.calibration_requires_reassessment(
+                    c,
+                    (original, transcript.as_ref()),
+                    &original_view,
+                    &lineage,
+                    out,
+                    withdrawals,
+                )? {
+                    return Ok(vec![]);
                 }
                 if self.scoped_corrections
                     && self.linked_calibration_requires_reassessment(
-                        r,
+                        transcript.as_ref(),
                         original,
                         &lineage.visited,
                         out,
@@ -486,7 +512,36 @@ impl Evaluation<'_> {
                 {
                     return Ok(vec![]);
                 }
-                Ok(vec![r.field("result")?])
+                self.delegated_sources(original, r, &original_view, proof)?;
+                let result = r.field("result")?;
+                let mut outcomes = vec![result];
+                let typed = c.field::<String>("predicate")? == "training-target";
+                if let Some(transcript) = transcript {
+                    ensure!(
+                        transcript.result == Some(result),
+                        "delegated transcript differs from its verdict"
+                    );
+                    transcript.check_branch_warrants()?;
+                    self.check_forwarded_bindings(c, &transcript)?;
+                    ensure!(
+                        !typed
+                            || transcript.horizon_complete
+                            || !matches!(result, Standing::Supported | Standing::Contested),
+                        "incomplete typed outcome receipt"
+                    );
+                    if transcript.horizon_complete {
+                        self.forward_scoped_evidence(c, typed, &transcript, original, proof, out)?;
+                    }
+                    if let Some(side) = transcript.conditional_side() {
+                        outcomes.push(side);
+                    }
+                } else {
+                    ensure!(
+                        !typed || result != Standing::Supported,
+                        "delegated training target needs a typed outcome receipt"
+                    );
+                }
+                Ok(outcomes)
             }
             method => science::evaluate(
                 method,
@@ -496,23 +551,24 @@ impl Evaluation<'_> {
                     self.inventory
                         .documents
                         .get(&id)
-                        .cloned()
                         .context("missing scientific input")
                 },
                 out,
-            ),
+                proof,
+            )
+            .map(|standing| vec![standing]),
         }
     }
 
     fn linked_calibration_requires_reassessment(
         &self,
-        previous: &Document,
+        transcript: Option<&Receipt>,
         receipt: Id,
         lineage: &BTreeSet<Id>,
         out: &mut Receipt,
     ) -> Result<bool> {
         let mut applied = BTreeSet::new();
-        if let Ok(transcript) = previous.field::<Receipt>("original_transcript") {
+        if let Some(transcript) = transcript {
             applied.extend(transcript.checks.iter().filter_map(|check| {
                 if check.test != CALIBRATION_IDENTITY_CHECK || check.status != Status::Pass {
                     return None;
@@ -548,10 +604,10 @@ impl Evaluation<'_> {
                 id,
                 notice,
                 arguments.iter().copied(),
-                self.s.objects.len(),
+                self.horizon.member_count(),
                 &mut frontier,
             )?;
-            let previously_applied = self.aliases.intersects(id, &applied);
+            let previously_applied = applied.contains(&id);
             let applies = !uses.is_empty();
             if applies {
                 out.applicable_notices.insert(id);
@@ -572,18 +628,9 @@ impl Evaluation<'_> {
     }
 }
 pub fn assess(store: &Archive, s: &Snapshot, q: &Query) -> Result<Receipt> {
-    assess_for_evaluator(store, s, q, EVALUATOR_ID)
-}
-
-pub(crate) fn assess_for_evaluator(
-    store: &Archive,
-    s: &Snapshot,
-    q: &Query,
-    evaluator: &str,
-) -> Result<Receipt> {
     store.with_read_view(|| {
         s.ensure_hydrated()?;
-        Ok(assess_with_inventory(store, s, q, evaluator, &mut ReadInventory::default())?.receipt)
+        Ok(assess_with_inventory(store, s, q, &mut ReadInventory::default())?.receipt)
     })
 }
 
@@ -591,26 +638,41 @@ pub(crate) fn assess_for_evaluator(
 pub(crate) struct Assessment {
     pub(crate) receipt: Receipt,
     pub(crate) withdrawals: WithdrawalChecks,
+    bytes_left: ByteBudget,
 }
 
 pub(crate) fn assess_with_inventory(
     store: &Archive,
     s: &Snapshot,
     q: &Query,
-    evaluator: &str,
     inventory: &mut ReadInventory,
 ) -> Result<Assessment> {
-    let rules = EvaluatorRules::for_id(evaluator)?;
-    let withdrawal_rules = rules.withdrawal;
-    let mut assessment = Assessment::default();
+    assess_in(
+        store,
+        &InventoryReader::materialized(store, s),
+        q,
+        inventory,
+    )
+}
+
+fn assess_in(
+    store: &Archive,
+    horizon: &InventoryReader<'_>,
+    q: &Query,
+    inventory: &mut ReadInventory,
+) -> Result<Assessment> {
+    let mut assessment = Assessment {
+        bytes_left: ByteBudget::new(q.byte_limit),
+        ..Assessment::default()
+    };
     let out = &mut assessment.receipt;
     let withdrawals = &mut assessment.withdrawals;
-    let target = store.read(s, q.target, "read");
+    let target = horizon.read(q.target);
     let score = target
         .as_ref()
         .ok()
         .and_then(|c| c.field::<String>("predicate").ok())
-        .is_some_and(|x| x.starts_with("score-"));
+        .is_some_and(|x| check_only(&x));
     out.result = if score {
         None
     } else {
@@ -619,84 +681,80 @@ pub(crate) fn assess_with_inventory(
     let run = (|| -> Result<()> {
         let c = target?;
         ensure!(c.kind == Kind::Claim, "query target is not a claim");
-        let policy = store.read(s, q.policy, "read")?;
+        let policy = horizon.read(q.policy)?;
         ensure!(
-            policy.kind == Kind::Policy && policy.scope == "research-policy-1",
+            policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
             "unsupported query policy"
         );
-        out.dependencies.extend([q.target, q.policy]);
-        let coverage = rules
-            .notice_coverage
-            .map(|version| notice_coverage::CoverageAuthority::from_policy(version, &policy))
-            .transpose()?
-            .flatten();
-        inventory.search(store, s, q, out, &rules.notice_budget, coverage.as_ref())?;
-        let mut aliases = Equivalence::default();
-        for &mapping in &q.mappings {
-            aliases.add(store.verify_mapping_with(s, mapping, rules.manifests)?);
-            out.dependencies.insert(mapping);
-        }
-        for &id in &q.previous_receipts {
-            let prior = store.read(s, id, "read")?;
+        let source_required = if policy.fields.contains_key("source_required_for") {
+            let predicates: BTreeSet<String> = policy.field("source_required_for")?;
             ensure!(
-                prior.kind == Kind::Assessment && aliases.equivalent(prior.one("claim")?, q.target),
+                predicates.iter().all(|p| !p.trim().is_empty()),
+                "empty source policy predicate"
+            );
+            predicates.contains(&c.field::<String>("predicate")?)
+        } else {
+            false
+        };
+        out.dependencies.extend([q.target, q.policy]);
+        let coverage = notice_coverage::CoverageAuthority::from_policy(&policy)?;
+        inventory.search(
+            store,
+            horizon,
+            q,
+            out,
+            &mut assessment.bytes_left,
+            coverage.as_ref(),
+        )?;
+        for &id in &q.previous_receipts {
+            let prior = horizon.read(id)?;
+            ensure!(
+                prior.kind == Kind::Assessment && prior.one("claim")? == q.target,
                 "previous receipt covers another target"
             );
         }
-        let calibration_identities = if rules.physical_identity {
-            CalibrationIdentities::admit(
-                &EvidenceView {
-                    store,
-                    snapshot: s,
-                    inventory,
-                    aliases: &aliases,
-                },
-                &policy,
-                q.budget,
-            )?
-        } else {
-            CalibrationIdentities::default()
-        };
-        let corrections = rules.corrections.for_policy(&policy);
-        let view = Evaluation {
+        let calibration_identities = CalibrationIdentities::admit(
+            &EvidenceView {
+                store,
+                horizon,
+                inventory,
+            },
+            &policy,
+            q.budget,
+        )?;
+        let input_versions = policy.fields.contains_key("input_correction_keys");
+        let scoped = input_versions || policy.fields.contains_key("foreign_calibration_keys");
+        let view = EvaluationContext {
             store,
-            s,
+            horizon,
             inventory,
-            aliases,
             policy,
-            manifest_encoding: rules.manifests,
-            withdrawal_rules,
+            policy_id: q.policy,
             calibration_identities,
-            input_corrections: corrections.input_versions,
-            scoped_corrections: corrections.scoped,
+            scoped_corrections: scoped,
+            argument_budget: q.budget,
         };
-        let input_corrections = if corrections.input_versions {
-            admitted_corrections(
-                &view.evidence_view(),
-                &correction_keys(&view.policy)?,
-                corrections.scoped,
-            )?
-        } else {
-            Vec::new()
-        };
-        if rules.notice_coverage.is_some() {
-            for entry in &input_corrections {
-                out.check(
-                    "input correction authority",
-                    Status::Pass,
-                    "verified signature for the exact source version and correction scope",
-                    &[entry.id, entry.signature],
-                );
-            }
+        let input_corrections =
+            admitted_corrections(&view.evidence_view(), &correction_keys(&view.policy)?)?;
+        for entry in &input_corrections {
+            out.check(
+                "input correction authority",
+                Status::Pass,
+                "verified signature for the exact source version and correction scope",
+                &[entry.id, entry.signature],
+            );
         }
         let mut correction_exclusions: BTreeMap<Id, usize> = BTreeMap::new();
-        let mut pro = false;
-        let mut con = false;
         for &arg in &q.arguments {
-            let evidence = store.explain(s, &[arg], "read", q.budget, 48);
+            let evidence = horizon.explain(&[arg], "read", q.budget, 48);
             // Preserve the archival provenance used to replay historical receipts.
             out.dependencies.extend(&evidence.visited);
             let argument = view.doc(arg, Kind::Argument);
+            let mut proof =
+                ArgumentEvidence::new(arg, argument.as_ref().ok().copied(), source_required, out);
+            if !score {
+                proof.result = Some(Standing::Unresolved);
+            }
             let recorded_reading = argument
                 .as_ref()
                 .ok()
@@ -705,15 +763,16 @@ pub(crate) fn assess_with_inventory(
                 })
                 .and_then(|a| a.one("reading").ok());
             let recorded_premises = recorded_reading
-                .map(|reading| store.explain_recorded_reading(s, arg, reading, q.budget));
+                .map(|reading| horizon.explain_recorded_reading(arg, reading, q.budget));
             let premises = recorded_premises.as_ref().unwrap_or(&evidence);
             out.frontier.extend(premises.frontier.keys());
-            if rules.notice_coverage.is_some() && !premises.frontier.is_empty() {
+            if !premises.frontier.is_empty() {
                 out.unknown(
                     "argument evidence",
                     "argument has missing or restricted inputs",
                     &[arg],
                 );
+                proof.finish(out);
                 continue;
             }
             let result = (|| -> Result<Vec<Standing>> {
@@ -726,23 +785,43 @@ pub(crate) fn assess_with_inventory(
                     a.subject == c.subject && a.scope == c.scope && a.one("claim")? == q.target,
                     "argument targets a different claim"
                 );
+                let mut pending_cases = BTreeSet::new();
                 if !input_corrections.is_empty() {
-                    // Keep the full-provenance requirement when replaying rules-3 receipts.
-                    if !corrections.scoped {
-                        out.frontier.extend(evidence.frontier.keys());
-                        ensure!(
-                            evidence.frontier.is_empty(),
-                            "input dependencies are incomplete"
-                        );
-                    }
+                    let alternatives =
+                        ReviewDependencies::from_argument(arg, a, &view.inventory.documents);
+                    let forwarded =
+                        dependency_correction::ForwardedCorrections::from_argument(&view, a);
                     let evidence_view = view.evidence_view();
                     let mut pending = false;
                     for entry in &input_corrections {
                         let inputs = [entry.id, entry.signature, arg];
-                        match entry
-                            .correction
-                            .exposure(&evidence_view, &[arg], &evidence)?
+                        let impact =
+                            entry
+                                .correction
+                                .exposure(&evidence_view, &[arg], &evidence)?;
+                        if impact != CorrectionImpact::Outside
+                            && let Some(cases) = &alternatives
+                            && entry.review_cases(
+                                &evidence_view,
+                                cases,
+                                &evidence,
+                                out,
+                                &mut pending_cases,
+                            )?
                         {
+                            continue;
+                        }
+                        if impact != CorrectionImpact::Outside
+                            && let Some(previous) = &forwarded
+                            && previous.covers(entry, &evidence_view, arg, &evidence)?
+                        {
+                            out.applicable_notices.insert(entry.id);
+                            out.check("input correction applicability", Status::Pass,
+                                "signed assessment already evaluated this correction under the selected policy",
+                                &[entry.id, entry.signature, arg, previous.receipt]);
+                            continue;
+                        }
+                        match impact {
                             CorrectionImpact::Affected => {
                                 out.applicable_notices.insert(entry.id);
                                 out.check(
@@ -764,10 +843,7 @@ pub(crate) fn assess_with_inventory(
                             }
                             CorrectionImpact::Outside => {
                                 *correction_exclusions.entry(entry.id).or_default() += 1;
-                                if q.required_notices
-                                    .iter()
-                                    .any(|id| view.aliases.equivalent(*id, entry.id))
-                                {
+                                if q.required_notices.contains(&entry.id) {
                                     out.check(
                                         "input correction applicability",
                                         Status::NotApplicable,
@@ -780,35 +856,37 @@ pub(crate) fn assess_with_inventory(
                     }
                     ensure!(!pending, "admitted input correction requires reassessment");
                 }
-                let measurement = MeasurementUse::for_argument(
-                    a,
-                    |id| view.inventory.documents.get(&id),
-                    withdrawal_rules,
-                )
-                .unwrap_or_default();
+                let measurement =
+                    MeasurementUse::for_argument(a, |id| view.inventory.documents.get(&id))
+                        .unwrap_or_default();
                 ensure!(
                     !view.challenged(&c.scope, &premises.visited, measurement, out, withdrawals)?,
                     "argument under an admitted notice"
                 );
-                view.warrant(&c, a, arg, out, withdrawals)
+                let results = view.warrant(&c, a, &mut proof, out, withdrawals, &pending_cases)?;
+                proof.require_source()?;
+                Ok(results)
             })();
             match result {
-                Ok(results) => {
-                    for r in results {
-                        pro |= matches!(r, Standing::Supported | Standing::Contested);
-                        con |= matches!(r, Standing::Refuted | Standing::Contested);
+                Ok(results) if !score => {
+                    proof.record_alternatives(&results);
+                    if proof.conditional_result.is_some() {
+                        out.unknown(
+                            "argument alternatives",
+                            "the decisive branch requires a choice among admitted alternatives",
+                            &[arg],
+                        );
                     }
                 }
+                Ok(_) => {}
                 Err(e) => out.unknown("argument warrant", &e.to_string(), &[arg]),
             }
+            proof.finish(out);
         }
-        if rules.notice_coverage.is_some() && !q.arguments.is_empty() {
+        if !q.arguments.is_empty() {
             for entry in &input_corrections {
                 if correction_exclusions.get(&entry.id) == Some(&q.arguments.len())
-                    && !q
-                        .required_notices
-                        .iter()
-                        .any(|id| view.aliases.equivalent(*id, entry.id))
+                    && !q.required_notices.contains(&entry.id)
                 {
                     out.check(
                         "input correction applicability",
@@ -820,15 +898,9 @@ pub(crate) fn assess_with_inventory(
             }
         }
         for &notice in &q.required_notices {
-            let endpoints = view.aliases.endpoints(notice);
+            let endpoints = BTreeSet::from([notice]);
             let applies = !endpoints.is_disjoint(&out.applicable_notices);
-            let excluded = rules.resolve_required_withdrawals
-                && out.frontier.is_empty()
-                && if view.inventory.notices.is_disjoint(&endpoints) {
-                    out.legacy_excludes_non_notice(&endpoints)
-                } else {
-                    withdrawals.excludes_notice(&endpoints)
-                };
+            let excluded = out.frontier.is_empty() && withdrawals.excludes_notice(&endpoints);
             let input_excluded = out.frontier.is_empty()
                 && !q.arguments.is_empty()
                 && endpoints
@@ -855,9 +927,9 @@ pub(crate) fn assess_with_inventory(
                         && time <= now
                         && now - time <= max_age
                         && let Ok(h) = d.one("inventory")
-                        && let Ok(inventory) = store.linked_snapshot(s, h, rules.manifests)
+                        && let Ok(inventory) = store.linked_snapshot_in(horizon, h)
                         && inventory.source == source
-                        && inventory.objects.is_subset(&s.objects)
+                        && horizon.covers(&inventory)?
                         && let Ok(sig) =
                             view.signed(id, notice_coverage::FRESHNESS_SCOPE, "horizon")
                     {
@@ -879,12 +951,13 @@ pub(crate) fn assess_with_inventory(
         }
         out.horizon_complete = true;
         if !score {
-            out.result = Some(Standing::both(pro, con));
-            if pro && con {
+            let result = out.claim_standing(None)?;
+            out.result = Some(result);
+            if result == Standing::Contested {
                 out.obligations
                     .insert("adjudicate competing admissible accounts".into());
             }
-            if !pro && !con {
+            if result == Standing::Unresolved {
                 out.obligations
                     .insert("no decisive admitted argument".into());
             }
@@ -896,39 +969,64 @@ pub(crate) fn assess_with_inventory(
     }
     Ok(assessment)
 }
-pub fn deposit_receipt(
-    store: &Archive,
-    s: &Snapshot,
-    q: &Query,
-    r: &Receipt,
-    f: Format,
-) -> Result<Id> {
-    deposit_receipt_for_evaluator(store, s, q, r, f, EVALUATOR_ID, None)
+impl Archive {
+    /// Assess the selected head using bounded inventory pages and store its receipt atomically.
+    pub fn assess_and_deposit(&self, head: Id, query: &Query) -> Result<(Id, Receipt)> {
+        check_receipt_budget(query)?;
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let horizon = self.inventory_reader(head)?;
+        let mut assessment = assess_in(self, &horizon, query, &mut ReadInventory::default())?;
+        let id = deposit_receipt_in(&horizon, query, &mut assessment, None)?;
+        transaction.commit()?;
+        Ok((id, assessment.receipt))
+    }
 }
-pub(crate) fn deposit_receipt_for_evaluator(
-    store: &Archive,
-    s: &Snapshot,
+
+pub fn deposit_receipt(store: &Archive, s: &Snapshot, q: &Query, r: &Receipt) -> Result<Id> {
+    check_receipt_budget(q)?;
+    let transaction = store
+        .db
+        .is_autocommit()
+        .then(|| {
+            rusqlite::Transaction::new_unchecked(
+                &store.db,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+        })
+        .transpose()?;
+    let horizon = InventoryReader::materialized(store, s);
+    // Only the evaluator can supply both the authoritative transcript and its remaining budget.
+    let mut assessment = assess_in(store, &horizon, q, &mut ReadInventory::default())?;
+    ensure!(
+        assessment.receipt == *r,
+        "supplied receipt differs from the evaluated evidence"
+    );
+    let id = deposit_receipt_in(&horizon, q, &mut assessment, None)?;
+    if let Some(transaction) = transaction {
+        transaction.commit()?;
+    }
+    Ok(id)
+}
+
+fn deposit_receipt_in(
+    horizon: &InventoryReader<'_>,
     q: &Query,
-    r: &Receipt,
-    f: Format,
-    evaluator: &str,
+    assessment: &mut Assessment,
     predecessor: Option<Id>,
 ) -> Result<Id> {
-    check_receipt_budget(q)?;
-    let snapshot_id = store.deposit_manifest(s)?;
-    store.document(
-        &receipt_document(store, s, snapshot_id, q, r, evaluator, predecessor)?,
-        f,
-        Id::blob(PUBLIC),
-    )
+    let snapshot_id = horizon.deposit_manifest()?;
+    let document = receipt_document(horizon, snapshot_id, q, &assessment.receipt, predecessor)?;
+    horizon.deposit_derived(&document, &mut assessment.bytes_left, None)
 }
+
 pub(crate) fn receipt_document(
-    store: &Archive,
-    s: &Snapshot,
+    horizon: &InventoryReader<'_>,
     snapshot_id: Id,
     q: &Query,
     r: &Receipt,
-    evaluator: &str,
     predecessor: Option<Id>,
 ) -> Result<Document> {
     let mut edges = vec![
@@ -944,6 +1042,11 @@ pub(crate) fn receipt_document(
             .into_iter()
             .map(|x| link("argument", x)),
     );
+    for citation in r.contributing_sources() {
+        let mut witness = link("source-witness", citation.record);
+        witness.qualifier = citation.source.to_string();
+        edges.push(witness);
+    }
     edges.extend(r.dependencies.iter().map(|x| link("dependency", *x)));
     edges.extend(r.visible_notices.iter().map(|x| link("visible-notice", *x)));
     edges.extend(
@@ -952,13 +1055,12 @@ pub(crate) fn receipt_document(
             .map(|id| link("previous-receipt", *id)),
     );
     edges.extend(predecessor.map(|id| link("reassessed-from", id)));
-    edges.extend(q.mappings.iter().map(|x| link("mapping", *x)));
     edges.extend(
         q.required_notices
             .iter()
             .map(|x| link("required-notice", *x)),
     );
-    let claim = store.read(s, q.target, "read").ok();
+    let claim = horizon.read(q.target).ok();
     let subject = claim.as_ref().map_or("opaque target", |c| &c.subject);
     let scope = claim
         .as_ref()
@@ -968,7 +1070,7 @@ pub(crate) fn receipt_document(
         "result": r.result,
         "original_transcript": r,
         "original_query": q,
-        "evaluator": evaluator,
+        "evaluator": EVALUATOR_ID,
     });
     Document::new(Kind::Assessment, subject, scope, fields, edges)
 }

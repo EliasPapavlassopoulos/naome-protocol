@@ -1,15 +1,11 @@
-//! Admission of physical identity assertions, separate from format equivalence.
+//! Admission of evidence that two calibration records describe the same physical event.
 use super::{
     Status,
-    correction::{
-        LinkedCalibrationNotice, MeasurementUse, WithdrawalApplicability, WithdrawalRules,
-    },
+    correction::{LinkedCalibrationNotice, MeasurementUse, WithdrawalApplicability},
     inventory::EvidenceView,
 };
 use crate::{
-    migration::Equivalence,
     profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind},
-    store::ManifestEncoding,
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -18,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Keys = BTreeMap<String, BTreeSet<String>>;
 
-impl EvidenceView<'_> {
+impl EvidenceView<'_, '_> {
     fn calibration(&self, id: Id) -> Result<&Document> {
         let doc = self
             .inventory
@@ -33,14 +29,12 @@ impl EvidenceView<'_> {
     }
 
     fn check_inventory(&self, head: Id, calibration: Id, original: Id) -> Result<String> {
-        let manifest =
-            self.store
-                .linked_snapshot(self.snapshot, head, ManifestEncoding::Canonical)?;
+        let manifest = self.store.linked_snapshot_in(self.horizon, head)?;
         ensure!(
             manifest.objects.contains(&calibration) && manifest.objects.contains(&original),
             "calibration or original outside its asserted inventory"
         );
-        self.store.resolve(self.snapshot, original, "read")?;
+        self.horizon.resolve(original)?;
         Ok(manifest.source.clone())
     }
 }
@@ -68,7 +62,7 @@ pub(crate) struct AdmittedIdentity {
 
 impl CalibrationIdentities {
     pub(crate) fn admit(
-        evidence: &EvidenceView<'_>,
+        evidence: &EvidenceView<'_, '_>,
         policy: &Document,
         budget: usize,
     ) -> Result<Self> {
@@ -104,19 +98,16 @@ impl CalibrationIdentities {
                 continue;
             }
             let to = evidence.calibration(recipient);
-            if to.as_ref().is_ok_and(|to| to.scope != assertion.scope)
-                || evidence.aliases.representative(source)
-                    == evidence.aliases.representative(recipient)
-            {
+            if to.as_ref().is_ok_and(|to| to.scope != assertion.scope) || source == recipient {
                 continue;
             }
             let slot = result
                 .by_source
-                .entry(evidence.aliases.representative(source))
+                .entry(source)
                 .or_default()
                 .entry(assertion.scope.clone())
                 .or_default()
-                .entry(evidence.aliases.representative(recipient))
+                .entry(recipient)
                 .or_default();
             let scope = [&from.scope, &assertion.scope];
             let endpoints = [source, recipient];
@@ -147,11 +138,10 @@ impl CalibrationIdentities {
 
     pub(crate) fn recipients_for(
         &self,
-        aliases: &Equivalence,
         source: Id,
     ) -> impl Iterator<Item = (Id, &AdmittedIdentity)> {
         self.by_source
-            .get(&aliases.representative(source))
+            .get(&source)
             .into_iter()
             .flat_map(BTreeMap::values)
             .filter_map(|targets| {
@@ -171,7 +161,7 @@ impl CalibrationIdentities {
 
     pub(crate) fn affected_uses(
         &self,
-        evidence: &EvidenceView<'_>,
+        evidence: &EvidenceView<'_, '_>,
         notice_id: Id,
         notice: &Document,
         candidates: impl IntoIterator<Item = Id>,
@@ -188,20 +178,15 @@ impl CalibrationIdentities {
             return Ok(foreign_uses);
         };
         let recipients: BTreeMap<_, _> = self
-            .recipients_for(evidence.aliases, linked.source)
+            .recipients_for(linked.source)
             .filter(|(_, proof)| proof.source_scope == notice.scope)
-            .flat_map(|(recipient, proof)| {
-                evidence
-                    .aliases
-                    .members(recipient)
-                    .map(move |id| (id, proof))
-            })
             .collect();
         if recipients.is_empty() {
             return Ok(foreign_uses);
         }
         let docs = &evidence.inventory.documents;
         let mut unknown_uses = BTreeSet::new();
+        let mut measurements = Vec::new();
         for id in candidates {
             let Some(document) = docs.get(&id) else {
                 continue;
@@ -220,44 +205,42 @@ impl CalibrationIdentities {
                     if document.fields.get("method").and_then(Value::as_str)
                         == Some("simultaneous-bounds") =>
                 {
-                    MeasurementUse::for_argument(
-                        document,
-                        |reading| docs.get(&reading),
-                        WithdrawalRules::Scoped,
-                    )
+                    MeasurementUse::for_argument(document, |reading| docs.get(&reading))
                 }
-                Kind::Occurrence if document.fields.contains_key("gauge") => Some(
-                    MeasurementUse::from_reading(document, WithdrawalRules::Scoped),
-                ),
+                Kind::Occurrence if document.fields.contains_key("gauge") => {
+                    Some(MeasurementUse::from_reading(document))
+                }
                 _ => None,
             };
-            if let Some(measurement) = measurement {
-                if !measurement.complete() {
-                    unknown_uses.insert(id);
-                } else if measurement.matches_mode(&proof.mode) {
-                    match linked.applicability(measurement) {
-                        WithdrawalApplicability::Applies => {
-                            foreign_uses.insert(id);
-                        }
-                        WithdrawalApplicability::Unknown(_) => {
-                            unknown_uses.insert(id);
-                        }
-                        WithdrawalApplicability::Excluded => {}
+            let Some(measurement) = measurement else {
+                continue;
+            };
+            if !measurement.complete() {
+                unknown_uses.insert(id);
+            } else if !measurement.matches_mode(&proof.mode) {
+                continue;
+            } else {
+                match linked.applicability(measurement) {
+                    WithdrawalApplicability::Applies => {
+                        foreign_uses.insert(id);
                     }
+                    WithdrawalApplicability::Unknown(_) => {
+                        unknown_uses.insert(id);
+                    }
+                    WithdrawalApplicability::Excluded => continue,
                 }
             }
+            measurements.push(measurement);
         }
         if foreign_uses.is_empty() && unknown_uses.is_empty() {
             return Ok(foreign_uses);
         }
-        linked.verify_evidence(|id| docs.get(&id).context("notice evidence unavailable"))?;
-        let dependencies = evidence.store.explain(
-            evidence.snapshot,
-            &[notice_id, signature],
-            "read",
-            budget,
-            48,
-        );
+        linked.verify_evidence(measurements, |id| {
+            docs.get(&id).context("notice evidence unavailable")
+        })?;
+        let dependencies = evidence
+            .horizon
+            .explain(&[notice_id, signature], "read", budget, 48);
         if !dependencies.frontier.is_empty() {
             foreign_uses.clear();
         }
@@ -268,7 +251,7 @@ impl CalibrationIdentities {
 
     pub(crate) fn correction_signature(
         &self,
-        evidence: &EvidenceView<'_>,
+        evidence: &EvidenceView<'_, '_>,
         notice: Id,
         scope: &str,
         role: &str,
@@ -279,7 +262,7 @@ impl CalibrationIdentities {
 }
 
 fn endpoints<'a>(
-    view: &'a EvidenceView<'_>,
+    view: &'a EvidenceView<'_, '_>,
     assertion: &Document,
 ) -> Result<(&'a Document, Id, Id)> {
     let claim = view
@@ -303,7 +286,7 @@ fn endpoints<'a>(
 }
 
 fn verify_check(
-    view: &EvidenceView<'_>,
+    view: &EvidenceView<'_, '_>,
     check: Id,
     signature: Id,
     claim: &Document,
@@ -354,8 +337,8 @@ fn verify_check(
         "expected two archive sources"
     );
     let proof = view
-        .store
-        .explain(view.snapshot, &[check, signature], "read", budget, 48);
+        .horizon
+        .explain(&[check, signature], "read", budget, 48);
     ensure!(
         proof.frontier.is_empty(),
         "identity has an unavailable dependency"
@@ -369,7 +352,7 @@ fn verify_check(
 }
 
 fn challenged(
-    view: &EvidenceView<'_>,
+    view: &EvidenceView<'_, '_>,
     scopes: [&String; 2],
     endpoints: [Id; 2],
     inputs: &BTreeSet<Id>,
@@ -389,7 +372,7 @@ fn challenged(
                 Some("withdraw" | "challenge" | "replace")
             )
             && notice.roles("target").any(|target| {
-                let targets = view.aliases.endpoints(target);
+                let targets = BTreeSet::from([target]);
                 !endpoints.iter().any(|id| targets.contains(id)) && !targets.is_disjoint(inputs)
             })
             && view

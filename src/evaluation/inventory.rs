@@ -1,12 +1,10 @@
 use super::{
     NoticeSearch, Query, Receipt,
-    notice_coverage::{CoverageAuthority, Exclusion, SearchRole, search_role},
-    rules::NoticeBudget,
+    notice_coverage::{CoverageAuthority, SearchRole, search_role},
 };
 use crate::{
-    migration::Equivalence,
-    profile::{Document, Kind, verify_attestation},
-    store::{Archive, InventoryReader, Snapshot},
+    profile::{Document, Kind, RESEARCH_POLICY, verify_attestation},
+    store::{Archive, ByteBudget, InventoryReader, Snapshot},
     wire::Id,
 };
 use anyhow::{Result, ensure};
@@ -22,6 +20,7 @@ pub(crate) struct ReadInventory {
     inspected: BTreeMap<Id, bool>,
     remaining_cache_bytes: Option<usize>,
     attestations: BTreeMap<Id, BTreeSet<Id>>,
+    pub(super) review_alternatives: BTreeMap<Id, BTreeSet<Id>>,
     identity_checks: BTreeSet<Id>,
     skipped_identity_checks: bool,
     sizes: BTreeMap<Id, usize>,
@@ -49,6 +48,7 @@ impl ReadInventory {
         retain_for_replay: bool,
     ) -> Result<Self> {
         let mut inventory = Self::for_replay();
+        let horizon = InventoryReader::materialized(store, snapshot);
         for id in snapshot.records() {
             let retain = if retain_for_replay {
                 let size = inventory.size(store, id)?;
@@ -56,7 +56,7 @@ impl ReadInventory {
             } else {
                 false
             };
-            inventory.read(store, snapshot, id, retain);
+            inventory.read(&horizon, id, retain);
         }
         Ok(inventory)
     }
@@ -66,13 +66,14 @@ impl ReadInventory {
         snapshot: &Snapshot,
         budget: usize,
     ) -> (Self, BTreeSet<Id>, Option<UnscannedRecords>) {
+        let horizon = InventoryReader::materialized(store, snapshot);
         let mut records = snapshot.records();
         let mut inventory = Self::default();
         let mut frontier = BTreeSet::new();
         let mut after = None;
         for id in records.by_ref().take(budget) {
             after = Some(id);
-            if !inventory.read(store, snapshot, id, true) {
+            if !inventory.read(&horizon, id, true) {
                 frontier.insert(id);
             }
         }
@@ -120,14 +121,8 @@ impl ReadInventory {
         Ok(&self.identity_checks)
     }
 
-    pub(crate) fn read(
-        &mut self,
-        store: &Archive,
-        snapshot: &Snapshot,
-        id: Id,
-        retain: bool,
-    ) -> bool {
-        let hidden = match store.read(snapshot, id, "read") {
+    pub(crate) fn read(&mut self, horizon: &InventoryReader<'_>, id: Id, retain: bool) -> bool {
+        let hidden = match horizon.read(id) {
             Ok(document) => {
                 match search_role(&document) {
                     SearchRole::Notice => {
@@ -152,11 +147,15 @@ impl ReadInventory {
                     }
                     _ => {}
                 }
+                if document.kind == Kind::Profile && document.scope == "reviewed-alternatives" {
+                    self.review_alternatives
+                        .insert(id, document.roles("alternative").collect());
+                }
                 self.documents.insert(id, document);
                 self.inspected.insert(id, false);
                 return true;
             }
-            Err(_) => store.may_be_notice(snapshot, id, "read"),
+            Err(_) => horizon.may_be_notice(id),
         };
         self.inspected.insert(id, hidden);
         false
@@ -165,73 +164,61 @@ impl ReadInventory {
     pub(super) fn search(
         &mut self,
         store: &Archive,
-        snapshot: &Snapshot,
+        horizon: &InventoryReader<'_>,
         query: &Query,
         out: &mut Receipt,
-        budget_rule: &NoticeBudget,
+        bytes_left: &mut ByteBudget,
         coverage: Option<&CoverageAuthority>,
     ) -> Result<()> {
-        let records_only = !matches!(budget_rule, NoticeBudget::Objects);
         if let Some((records, bytes)) = self.complete_scan
-            && (if records_only {
-                records
-            } else {
-                snapshot.objects.len()
-            }) <= query.budget
-            && bytes <= query.byte_limit
+            && records <= query.budget
+            && bytes <= bytes_left.remaining()
         {
+            bytes_left.charge(bytes)?;
             out.visible_notices.extend(&self.notices);
-            if let Some(coverage) = coverage {
-                out.notice_search = Some(coverage_report(
-                    coverage.version,
-                    BTreeMap::new(),
-                    BTreeSet::new(),
-                ));
+            if coverage.is_some() {
+                out.notice_search = Some(coverage_report(BTreeMap::new(), BTreeSet::new()));
             }
             return Ok(());
         }
 
         let mut hidden = BTreeSet::new();
-        let mut bytes_left = query.byte_limit;
+        let starting_bytes = bytes_left.remaining();
         let mut records = 0;
-        let mut all_objects = snapshot.objects.iter().copied();
-        let mut records_in_order = snapshot.records();
-        let objects: &mut dyn Iterator<Item = Id> = if records_only {
-            &mut records_in_order
-        } else {
-            &mut all_objects
-        };
-        for (index, id) in objects.enumerate() {
-            if matches!(budget_rule, NoticeBudget::CompactRecords)
-                && (index >= query.budget || bytes_left == 0)
-            {
-                out.unscanned_records_from = Some(id);
-                out.frontier.insert(id);
+        let mut after = None;
+        let mut index = 0;
+        'pages: loop {
+            let limit = 128.min(query.budget.saturating_sub(index).saturating_add(1));
+            let page = horizon.records_after(after, limit)?;
+            let complete = page.len() < limit;
+            for id in page {
+                after = Some(id);
+                let position = index;
+                index += 1;
+                if position >= query.budget || bytes_left.remaining() == 0 {
+                    out.unscanned_records_from = Some(id);
+                    out.frontier.insert(id);
+                    break 'pages;
+                }
+                records += 1;
+                let size = self.size(store, id)?;
+                if bytes_left.charge(size).is_err() {
+                    out.frontier.insert(id);
+                    continue;
+                }
+                if !self.inspected.contains_key(&id) {
+                    let retain = self.reserve_cache_bytes(size);
+                    self.read(horizon, id, retain);
+                }
+                if self.notices.contains(&id) {
+                    out.visible_notices.insert(id);
+                }
+                if self.inspected.get(&id) == Some(&true) {
+                    hidden.insert(id);
+                }
+            }
+            if complete {
                 break;
-            }
-            if index >= query.budget {
-                out.frontier.insert(id);
-                continue;
-            }
-            if id.format().is_none() {
-                continue;
-            }
-            records += 1;
-            let size = self.size(store, id)?;
-            if size > bytes_left {
-                out.frontier.insert(id);
-                continue;
-            }
-            bytes_left -= size;
-            if !self.inspected.contains_key(&id) {
-                let retain = self.reserve_cache_bytes(size);
-                self.read(store, snapshot, id, retain);
-            }
-            if self.notices.contains(&id) {
-                out.visible_notices.insert(id);
-            }
-            if self.inspected.get(&id) == Some(&true) {
-                hidden.insert(id);
             }
         }
 
@@ -243,7 +230,7 @@ impl ReadInventory {
             if out.frontier.is_empty() {
                 hidden.retain(|id| {
                     // Available bytes with an opaque or invalid profile still need inspection.
-                    if store.readable(snapshot, *id).is_ok() {
+                    if horizon.readable(*id).is_ok() {
                         return true;
                     }
                     if let Some((signature, _)) = self
@@ -259,7 +246,7 @@ impl ReadInventory {
                 });
             }
             let unresolved = out.frontier.union(&hidden).copied().collect();
-            out.notice_search = Some(coverage_report(coverage.version, classified, unresolved));
+            out.notice_search = Some(coverage_report(classified, unresolved));
         }
         out.frontier.extend(hidden.iter().copied());
         ensure!(
@@ -268,38 +255,24 @@ impl ReadInventory {
         );
         ensure!(out.frontier.is_empty(), "notice search budget exhausted");
         if cacheable_scan {
-            self.complete_scan = Some((records, query.byte_limit - bytes_left));
+            self.complete_scan = Some((records, starting_bytes - bytes_left.remaining()));
         }
         Ok(())
     }
 }
 
-fn coverage_report(
-    version: Exclusion,
-    classified: BTreeMap<Id, Id>,
-    unresolved_records: BTreeSet<Id>,
-) -> NoticeSearch {
-    let mut report = NoticeSearch {
+fn coverage_report(classified: BTreeMap<Id, Id>, unresolved_records: BTreeSet<Id>) -> NoticeSearch {
+    NoticeSearch {
         complete: unresolved_records.is_empty(),
         unresolved_records,
-        ..NoticeSearch::default()
-    };
-    match version {
-        Exclusion::Occurrence => report.classified_occurrences = Some(classified),
-        Exclusion::Record => report.classified_records = Some(classified),
+        classified_records: Some(classified),
     }
-    report
 }
 
 impl UnscannedRecords {
     pub(super) fn expand(self, snapshot: &Snapshot, frontier: &mut BTreeSet<Id>) {
         frontier.extend(snapshot.records_after(self.after));
     }
-}
-
-enum GraphScan {
-    Legacy,
-    Compact { after: Option<Id> },
 }
 
 impl Archive {
@@ -312,16 +285,7 @@ impl Archive {
         budget: usize,
         depth: usize,
     ) -> Result<Value> {
-        self.with_read_view(|| {
-            Self::argument_graph_report(
-                InventoryReader::materialized(self, snapshot),
-                target,
-                purpose,
-                budget,
-                depth,
-                GraphScan::Legacy,
-            )
-        })
+        self.argument_graph_page(snapshot, target, purpose, budget, depth, None)
     }
 
     /// Use a compact record frontier. The returned cursor can resume the scan at the same snapshot.
@@ -341,7 +305,7 @@ impl Archive {
                 purpose,
                 budget,
                 depth,
-                GraphScan::Compact { after },
+                after,
             )
         })
     }
@@ -363,52 +327,40 @@ impl Archive {
                 purpose,
                 budget,
                 depth,
-                GraphScan::Compact { after },
+                after,
             )
         })
     }
 
     fn argument_graph_report(
-        mut inventory: InventoryReader<'_>,
+        inventory: InventoryReader<'_>,
         target: Id,
         purpose: &str,
         budget: usize,
         depth: usize,
-        scan: GraphScan,
+        mut after: Option<Id>,
     ) -> Result<Value> {
-        let mut after = match scan {
-            GraphScan::Legacy => None,
-            GraphScan::Compact { after } => after,
-        };
         if let Some(id) = after {
             ensure!(
-                id.format().is_some() && inventory.contains(id)?,
+                id.is_record() && inventory.contains(id)?,
                 "scan cursor is outside the snapshot record inventory"
             );
         }
-        let compact = matches!(scan, GraphScan::Compact { .. });
         let mut remaining = budget;
         let mut unscanned = None;
         let mut unsearched = BTreeSet::new();
         let mut arguments = Vec::new();
         let mut notices: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         'pages: loop {
-            let limit = if compact {
-                remaining.saturating_add(1).min(64)
-            } else {
-                64
-            };
+            let limit = remaining.saturating_add(1).min(64);
             let page = inventory.records_after(after, limit)?;
             if page.is_empty() {
                 break;
             }
             for id in page {
                 if remaining == 0 {
-                    if compact {
-                        unscanned = Some(UnscannedRecords { after, next: id });
-                        break 'pages;
-                    }
-                    unsearched.insert(id);
+                    unscanned = Some(UnscannedRecords { after, next: id });
+                    break 'pages;
                 } else {
                     remaining -= 1;
                     match inventory.read_for(id, purpose) {
@@ -440,7 +392,7 @@ impl Archive {
             .filter(|(_, targets)| !targets.is_disjoint(&graph.visited))
             .map(|(&id, _)| id)
             .collect();
-        let mut report = json!({
+        Ok(json!({
             "snapshot": inventory.id()?,
             "source": inventory.source(),
             "target": target,
@@ -449,25 +401,19 @@ impl Archive {
             "candidate_notices": contrary,
             "unsearched": unsearched,
             "budget_per_phase": budget,
-        });
-        if compact {
-            // A notice and the argument exposing its premise may fall on different pages.
-            // Keep the endpoints of every readable notice for the cross-page join.
-            report["notice_targets"] = json!(notices);
-            report["unscanned"] = json!(unscanned);
-        }
-        Ok(report)
+            "notice_targets": notices,
+            "unscanned": unscanned,
+        }))
     }
 }
 
-pub(crate) struct EvidenceView<'a> {
+pub(crate) struct EvidenceView<'a, 'db> {
     pub store: &'a Archive,
-    pub snapshot: &'a Snapshot,
+    pub horizon: &'a InventoryReader<'db>,
     pub inventory: &'a ReadInventory,
-    pub aliases: &'a Equivalence,
 }
 
-impl EvidenceView<'_> {
+impl EvidenceView<'_, '_> {
     pub(crate) fn signature(
         &self,
         id: Id,
@@ -475,18 +421,24 @@ impl EvidenceView<'_> {
         role: &str,
         trusted: &BTreeSet<String>,
     ) -> Option<Id> {
-        for endpoint in self.aliases.members(id) {
-            if self.store.resolve(self.snapshot, endpoint, "read").is_err() {
-                continue;
-            }
-            for (signature, record) in self.inventory.attestations(endpoint) {
-                if verify_attestation(record, endpoint, scope, role, "research-policy-1", trusted)
-                    .is_ok()
-                {
-                    return Some(signature);
-                }
-            }
-        }
-        None
+        self.signatures(id, scope, role, trusted).next()
+    }
+
+    pub(super) fn signatures<'a>(
+        &'a self,
+        id: Id,
+        scope: &'a str,
+        role: &'a str,
+        trusted: &'a BTreeSet<String>,
+    ) -> impl Iterator<Item = Id> + 'a {
+        let readable = self.horizon.resolve(id).is_ok();
+        self.inventory
+            .attestations(id)
+            .filter_map(move |(signature, record)| {
+                (readable
+                    && verify_attestation(record, id, scope, role, RESEARCH_POLICY, trusted)
+                        .is_ok())
+                .then_some(signature)
+            })
     }
 }

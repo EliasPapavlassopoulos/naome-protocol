@@ -40,8 +40,6 @@ pub struct PageIo {
     pub backing_written_bytes: u64,
 }
 
-const PATCH: u8 = 2;
-const MAX_DEPTH: u8 = 4;
 const COMPRESSED: u8 = 3;
 
 /// Physical encoding only. Inventory identity always commits the canonical JSON.
@@ -75,7 +73,7 @@ impl<'a> Tree<'a> {
             order: VecDeque::new(),
         }
     }
-    fn backing(&mut self, id: Id, hops: u8) -> Result<Vec<u8>> {
+    fn backing(&mut self, id: Id) -> Result<Vec<u8>> {
         let stored: Vec<u8> = self
             .db
             .prepare_cached("SELECT data FROM custody_pages WHERE id=?")?
@@ -88,24 +86,6 @@ impl<'a> Tree<'a> {
         let bytes = if stored.first() == Some(&COMPRESSED) {
             miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&stored[1..], MAX_PAGE)
                 .map_err(|_| anyhow::anyhow!("invalid compressed inventory page"))?
-        } else if stored.first() == Some(&PATCH) {
-            ensure!(
-                hops < MAX_DEPTH && stored.len() >= 37,
-                "invalid backing chain"
-            );
-            let base_id = Id::from_blob_digest(stored[1..33].try_into()?);
-            let base = self.backing(base_id, hops + 1)?;
-            let prefix = u16::from_be_bytes(stored[33..35].try_into()?) as usize;
-            let suffix = u16::from_be_bytes(stored[35..37].try_into()?) as usize;
-            ensure!(
-                prefix + suffix <= base.len() && prefix + suffix + stored.len() - 37 <= MAX_PAGE,
-                "invalid backing splice"
-            );
-            let mut bytes = Vec::with_capacity(prefix + suffix + stored.len() - 37);
-            bytes.extend_from_slice(&base[..prefix]);
-            bytes.extend_from_slice(&stored[37..]);
-            bytes.extend_from_slice(&base[base.len() - suffix..]);
-            bytes
         } else {
             stored
         };
@@ -113,7 +93,7 @@ impl<'a> Tree<'a> {
         Ok(bytes)
     }
     pub(in crate::store) fn read(&mut self, id: Id) -> Result<Page> {
-        let bytes = self.backing(id, 0)?;
+        let bytes = self.backing(id)?;
         self.io.reads += 1;
         self.io.read_bytes += bytes.len() as u64;
         Ok(serde_json::from_slice(&bytes)?)
@@ -151,6 +131,16 @@ impl<'a> Tree<'a> {
         Ok(result)
     }
     pub fn apply(&mut self, root: Option<Id>, changes: BTreeMap<String, Id>) -> Result<Id> {
+        self.apply_replacing(root, changes, &BTreeMap::new())
+    }
+
+    /// Replace only bindings whose previous value was verified by the caller.
+    pub(super) fn apply_replacing(
+        &mut self,
+        root: Option<Id>,
+        changes: BTreeMap<String, Id>,
+        previous_values: &BTreeMap<String, Id>,
+    ) -> Result<Id> {
         if changes.is_empty() {
             if let Some(id) = root {
                 return Ok(id);
@@ -165,7 +155,7 @@ impl<'a> Tree<'a> {
         }
         let keys: Vec<_> = changes.into_iter().collect();
         let mut row = match root {
-            Some(id) => self.update(id, &keys)?,
+            Some(id) => self.update(id, &keys, previous_values)?,
             None => self.save(keys, false)?,
         };
         while row.len() > 1 {
@@ -173,18 +163,28 @@ impl<'a> Tree<'a> {
         }
         Ok(row[0].1)
     }
-    fn update(&mut self, id: Id, changes: &[Entry]) -> Result<Vec<Entry>> {
+    fn update(
+        &mut self,
+        id: Id,
+        changes: &[Entry],
+        previous_values: &BTreeMap<String, Id>,
+    ) -> Result<Vec<Entry>> {
         let page = self.read(id)?;
         match page {
             Page::Leaf(rows) => {
                 let mut entries: BTreeMap<_, _> = rows.into_iter().collect();
-                let old_len = entries.len();
+                let mut changed = false;
                 for (key, value) in changes {
-                    if let Some(previous) = entries.insert(key.clone(), *value) {
-                        ensure!(previous == *value, "conflicting immutable inventory entry");
+                    let previous = entries.insert(key.clone(), *value);
+                    if previous != Some(*value) {
+                        ensure!(
+                            previous.is_none() || previous_values.get(key) == previous.as_ref(),
+                            "conflicting immutable inventory entry"
+                        );
+                        changed = true;
                     }
                 }
-                if old_len == entries.len() {
+                if !changed {
                     return Ok(vec![(entries.first_key_value().unwrap().0.clone(), id)]);
                 }
                 self.save(entries.into_iter().collect(), false)
@@ -199,7 +199,7 @@ impl<'a> Tree<'a> {
                     if cursor == end {
                         next.push((first.clone(), *child));
                     } else {
-                        next.extend(self.update(*child, &changes[cursor..end])?);
+                        next.extend(self.update(*child, &changes[cursor..end], previous_values)?);
                     }
                     cursor = end;
                 }
@@ -289,6 +289,25 @@ impl<'a> Tree<'a> {
         }
         anyhow::bail!("tree depth limit")
     }
+    /// Seek the greatest key at or below an inclusive upper bound.
+    pub(super) fn last_at_or_before(&mut self, mut root: Id, upper: &str) -> Result<Option<Entry>> {
+        for _ in 0..=32 {
+            let page = self.cached(root)?;
+            let entries = match page.as_ref() {
+                Page::Leaf(entries) | Page::Branch(entries) => entries,
+            };
+            let end = entries.partition_point(|(key, _)| key.as_str() <= upper);
+            let Some(entry) = entries[..end].last() else {
+                return Ok(None);
+            };
+            if matches!(page.as_ref(), Page::Leaf(_)) {
+                return Ok(Some(entry.clone()));
+            }
+            root = entry.1;
+        }
+        anyhow::bail!("tree depth limit")
+    }
+
     pub fn prefix(
         &mut self,
         root: Id,
@@ -296,12 +315,28 @@ impl<'a> Tree<'a> {
         limit: usize,
         found: &mut Vec<Id>,
     ) -> Result<()> {
+        self.prefix_after(root, prefix, None, limit, found)
+    }
+
+    /// Scan a prefix in key order, resuming after an optional full key.
+    pub(in crate::store) fn prefix_after(
+        &mut self,
+        root: Id,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+        found: &mut Vec<Id>,
+    ) -> Result<()> {
         match self.cached(root)?.as_ref() {
             Page::Leaf(rows) => {
-                for (k, id) in rows {
-                    if k.starts_with(prefix) && found.len() < limit {
-                        found.push(*id);
+                let start = rows.partition_point(|(k, _)| {
+                    k.as_str() < prefix || after.is_some_and(|key| k.as_str() <= key)
+                });
+                for (k, id) in &rows[start..] {
+                    if !k.starts_with(prefix) || found.len() >= limit {
+                        break;
                     }
+                    found.push(*id);
                 }
             }
             Page::Branch(rows) => {
@@ -311,8 +346,11 @@ impl<'a> Tree<'a> {
                     {
                         break;
                     }
-                    if rows.get(i + 1).is_none_or(|(end, _)| end.as_str() > prefix) {
-                        self.prefix(*id, prefix, limit, found)?;
+                    if rows
+                        .get(i + 1)
+                        .is_none_or(|(end, _)| end.as_str() > after.unwrap_or(prefix))
+                    {
+                        self.prefix_after(*id, prefix, after, limit, found)?;
                     }
                 }
             }

@@ -1,39 +1,208 @@
 use crate::{
-    evaluation::{Receipt, Standing, Status},
+    evaluation::{ArgumentEvidence, Receipt, Standing, Status},
     profile::{Document, Kind},
     wire::Id,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) fn evaluate(
+/// The predicate compares the signed endpoint difference to a strict threshold.
+pub(super) struct RawChange {
+    threshold: i64,
+    unit: String,
+}
+
+impl RawChange {
+    pub(super) fn from_claim(claim: &Document) -> Result<Self> {
+        Ok(Self {
+            threshold: claim.field("threshold")?,
+            unit: claim.field("unit")?,
+        })
+    }
+
+    pub(super) fn display_claim(document: &Document) -> Option<String> {
+        if document.kind != Kind::Claim
+            || document.fields.get("predicate")?.as_str()? != "raw-change-above"
+        {
+            return None;
+        }
+        Some(Self::from_claim(document).map_or_else(
+            |_| "Unrecognized recorded change proposition".into(),
+            |change| change.statement(),
+        ))
+    }
+
+    fn statement(&self) -> String {
+        format!(
+            "The final reading minus the initial reading exceeds {} {}.",
+            self.threshold, self.unit
+        )
+    }
+
+    /// A named rise can express the same comparison when the linked question names
+    /// that quantity. A negative threshold would also permit a fall.
+    pub(super) fn check_statement<'a>(
+        &self,
+        claim: &Document,
+        read_question: impl FnOnce(Id) -> Result<&'a Document>,
+    ) -> Result<()> {
+        if !claim.fields.contains_key("statement") {
+            return Ok(());
+        }
+        let statement: String = claim.field("statement")?;
+        if statement == self.statement() {
+            return Ok(());
+        }
+        let question = read_question(claim.one("question")?)?;
+        let quantity = question
+            .fields
+            .get("title")
+            .and_then(|value| value.as_str())
+            .and_then(|title| {
+                title
+                    .strip_prefix("Did the ")?
+                    .strip_suffix(" rise or fall?")
+            });
+        ensure!(
+            question.subject == claim.subject
+                && question.scope == claim.scope
+                && self.threshold >= 0
+                && quantity.is_some_and(|name| {
+                    !name.is_empty()
+                        && name.chars().all(char::is_alphabetic)
+                        && statement
+                            == format!(
+                                "The {name} rose by more than {} {}.",
+                                self.threshold, self.unit
+                            )
+                }),
+            "claim statement differs from the recorded change proposition"
+        );
+        Ok(())
+    }
+}
+
+fn format_micrometres(value: i64) -> String {
+    let magnitude = value.unsigned_abs();
+    let sign = if value < 0 { "-" } else { "" };
+    format!("{sign}{}.{:03}", magnitude / 1000, magnitude % 1000)
+}
+
+/// A manuscript reachable from two submitted witnesses establishes shared textual descent.
+fn source_independence<'a>(
+    claim: &Document,
+    argument: &Document,
+    argument_id: Id,
+    mut source: impl FnMut(Id, Id) -> Result<&'a Document>,
+    out: &mut Receipt,
+) -> Result<Standing> {
+    let witnesses: BTreeSet<_> = argument.roles("transcription").collect();
+    let mut owners: BTreeMap<_, _> = witnesses.iter().map(|&id| (id, id)).collect();
+    let mut immediate = BTreeSet::new();
+    let mut shared_immediate = false;
+    let mut shared = None;
+    for &witness in &witnesses {
+        let doc = source(argument_id, witness)?;
+        ensure!(
+            doc.kind == Kind::Derivation
+                && doc.subject == claim.subject
+                && doc.scope == claim.scope,
+            "wrong transcription scope"
+        );
+        let mut child = witness;
+        let mut parent = doc.one("manuscript")?;
+        loop {
+            let exemplar = source(child, parent)?;
+            if !matches!(exemplar.kind, Kind::Occurrence | Kind::Derivation) {
+                out.unknown(
+                    "manuscript descent",
+                    "the exemplar reference does not identify a manuscript occurrence or derivation",
+                    &[child, parent],
+                );
+                break;
+            }
+            if child == witness {
+                shared_immediate |= !immediate.insert(parent);
+            }
+            if let Some(owner) = owners.get(&parent) {
+                if *owner != witness {
+                    shared.get_or_insert(parent);
+                }
+                break;
+            }
+            owners.insert(parent, witness);
+            if exemplar.kind != Kind::Derivation {
+                break;
+            }
+            let mut parents = exemplar.roles("manuscript");
+            let Some(next) = parents.next() else { break };
+            if parents.next().is_some() {
+                out.unknown(
+                    "manuscript descent",
+                    "earlier exemplar is ambiguous",
+                    &[parent],
+                );
+                break;
+            }
+            child = parent;
+            parent = next;
+        }
+    }
+    ensure!(witnesses.len() >= 2, "need more witnesses");
+
+    let mut branch =
+        json!({"documents": witnesses.len(), "distinct_source_records": immediate.len()});
+    if let Some(id) = shared {
+        if !shared_immediate {
+            // The immediate-source counts alone do not show this intersection.
+            branch["shared_manuscript"] = json!(id);
+        }
+        out.branches.push(branch);
+        Ok(Standing::Refuted)
+    } else {
+        out.branches.push(branch);
+        out.obligations
+            .insert("independent custody and acquisition unknown".into());
+        Ok(Standing::Unresolved)
+    }
+}
+
+pub(super) fn evaluate<'a>(
     method: &str,
     c: &Document,
     a: &Document,
-    read: impl Fn(Id) -> Result<Document>,
+    mut read: impl FnMut(Id) -> Result<&'a Document>,
     out: &mut Receipt,
-) -> Result<Vec<Standing>> {
+    proof: &mut ArgumentEvidence,
+) -> Result<Standing> {
     let pred: String = c.field("predicate")?;
-    let evidence = |role: &str, kind: Kind| -> Result<Document> {
-        let d = read(a.one(role)?)?;
+    let argument = proof.argument;
+    let mut source = |record, id| -> Result<&'a Document> {
+        let doc = read(id)?;
+        proof.cite(record, id);
+        Ok(doc)
+    };
+    let mut evidence = |role: &str, kind: Kind| -> Result<&'a Document> {
+        let d = source(argument, a.one(role)?)?;
         ensure!(d.kind == kind, "wrong evidence kind");
         Ok(d)
     };
     let conclusion = match (method, pred.as_str()) {
         ("recorded-difference", "raw-change-above") => {
+            let change = RawChange::from_claim(c)?;
             let r = evidence("reading", Kind::Occurrence)?;
             ensure!(
                 r.subject == c.subject
                     && r.scope == c.scope
-                    && r.field::<String>("unit")? == c.field::<String>("unit")?,
+                    && r.field::<String>("unit")? == change.unit,
                 "reading outside scope"
             );
             let [before, after]: [i64; 2] = r.field("positions")?;
             let delta = i128::from(after) - i128::from(before);
             out.branches
                 .push(json!({"raw_difference":delta.to_string()}));
-            if delta > i128::from(c.field::<i64>("threshold")?) {
+            if delta > i128::from(change.threshold) {
                 Standing::Supported
             } else {
                 Standing::Refuted
@@ -41,65 +210,40 @@ pub(crate) fn evaluate(
         }
         ("least-zero", "least-element") => {
             let theorem = evidence("proof", Kind::Derivation)?;
-            ensure!(
-                theorem.field::<String>("kernel")? == "nat-order-zero-v1"
-                    && theorem.field::<Vec<String>>("steps")?
-                        == ["member-zero", "zero-le-every-nat", "least-intro"]
-                    && c.field::<String>("domain")? == "finite-nat-sets-containing-zero"
-                    && theorem.subject == c.subject
-                    && theorem.scope == c.scope,
-                "unsupported foundation, proof or domain"
-            );
+            let conclusion = super::finite_sets::Proposition::check_proof(c, theorem)?;
+            // Preserve the transcript encoding of the implicit-witness profile.
+            if c.fields.contains_key("witness") || theorem.fields.contains_key("conclusion") {
+                out.branches.push(json!({"conclusion": conclusion}));
+            }
             Standing::Supported
         }
         ("domain-inclusion", "covers-domain") => {
             let narrow = evidence("restricted", Kind::Claim)?;
-            ensure!(
-                narrow.subject == c.subject
-                    && narrow.scope == c.scope
-                    && narrow.field::<String>("domain")? == "finite-nat-sets-containing-zero"
-                    && c.field::<String>("domain")? == "nonempty-finite-nat-sets",
-                "unknown domain inclusion"
-            );
+            let conclusion = super::finite_sets::Proposition::check_domains(c, narrow)?;
             let witness: Vec<u64> = a.field("witness")?;
             ensure!(
                 !witness.is_empty() && !witness.contains(&0),
                 "invalid coverage counterexample"
             );
-            out.branches.push(json!({"counterexample":witness}));
+            let mut branch = json!({"counterexample":witness});
+            if c.fields.contains_key("restricted_domain") {
+                branch["conclusion"] = json!(conclusion);
+            }
+            out.branches.push(branch);
             Standing::Refuted
         }
         ("source-independence", "independent-witnesses") => {
-            let mut manuscripts = BTreeSet::new();
-            let mut copies = 0;
-            for id in a.roles("transcription") {
-                let d = read(id)?;
-                ensure!(
-                    d.kind == Kind::Derivation && d.subject == c.subject && d.scope == c.scope,
-                    "wrong transcription scope"
-                );
-                let ancestor = d.one("manuscript")?;
-                read(ancestor)?;
-                manuscripts.insert(ancestor);
-                copies += 1;
-            }
-            ensure!(copies >= 2, "need more witnesses");
-            out.branches
-                .push(json!({"documents":copies,"distinct_source_records":manuscripts.len()}));
-            if manuscripts.len() < copies {
-                Standing::Refuted
-            } else {
-                out.obligations
-                    .insert("independent custody and acquisition unknown".into());
-                Standing::Unresolved
-            }
+            source_independence(c, a, argument, source, out)?
         }
         ("sample-description", "sample-reports")
         | ("survey-identification", "population-effect") => {
             let mut units = BTreeSet::new();
             let mut rider_only = true;
-            for id in a.roles("response") {
-                let r = read(id)?;
+            let responses: BTreeSet<_> = a.roles("response").collect();
+            ensure!(!responses.is_empty(), "empty sample");
+            let mut unidentified = Vec::new();
+            for &id in &responses {
+                let r = source(argument, id)?;
                 ensure!(
                     r.kind == Kind::Occurrence
                         && r.scope == c.scope
@@ -108,12 +252,30 @@ pub(crate) fn evaluate(
                 );
                 rider_only &=
                     r.fields.get("sampling_frame").and_then(|v| v.as_str()) == Some("route-riders");
-                units.insert(r.field::<String>("respondent")?);
+                match r.fields.get("respondent").and_then(|value| value.as_str()) {
+                    Some(identity) if !identity.trim().is_empty() => {
+                        units.insert(identity);
+                    }
+                    _ => unidentified.push(id),
+                }
             }
-            ensure!(!units.is_empty(), "empty sample");
-            out.branches
-                .push(json!({"unique_reported_units":units.len()}));
-            if pred == "sample-reports" {
+            if unidentified.is_empty() {
+                out.branches
+                    .push(json!({"unique_reported_units":units.len()}));
+            } else {
+                out.unknown(
+                    "respondent identity",
+                    "respondent identity is unknown",
+                    &unidentified,
+                );
+                out.branches.push(
+                    json!({"response_records":responses.len(), "identified_units":units.len(),
+                    "unidentified_responses":unidentified.len()}),
+                );
+            }
+            if pred == "sample-reports" && !unidentified.is_empty() {
+                Standing::Unresolved
+            } else if pred == "sample-reports" {
                 ensure!(
                     c.field::<usize>("count")? == units.len(),
                     "claimed sample count disagrees"
@@ -159,7 +321,7 @@ pub(crate) fn evaluate(
             let mut counter = None;
             let mut cases = vec![];
             for id in a.roles("trace") {
-                let d = read(id)?;
+                let d = source(argument, id)?;
                 ensure!(
                     d.kind == Kind::Occurrence && d.scope == c.scope && d.subject == c.subject,
                     "trace scope mismatch"
@@ -184,8 +346,12 @@ pub(crate) fn evaluate(
                 let x = eval(&uf)?;
                 let y = eval(&mf)?;
                 ensure!(x >= 0 && x as u64 <= ud, "trace outside source domain");
-                cases.push(json!({"source_um":x,"target_mm":format!("{}.{:03}",y/1000,y.unsigned_abs()%1000),"within_target_grid":y>=0 && y as u64<=md}));
-                if x != y {
+                cases.push(json!({
+                    "source_um": x,
+                    "target_mm": format_micrometres(y),
+                    "within_target_grid": y >= 0 && y as u64 <= md,
+                }));
+                if x != y || (uf != mf && (y < 0 || y as u64 > md)) {
                     counter = Some(json!({"trace":trace,"source_um":x,"target_um":y}));
                 }
             }
@@ -194,7 +360,7 @@ pub(crate) fn evaluate(
                 out.branches
                     .push(json!({"mapping":"counterexample","witness":w}));
                 Standing::Refuted
-            } else if uf != "endpoint-change" || mf != uf {
+            } else if !matches!(uf.as_str(), "endpoint-change" | "peak-to-peak") || mf != uf {
                 out.obligations
                     .insert("definitions do not establish equivalence".into());
                 Standing::Unresolved
@@ -219,5 +385,28 @@ pub(crate) fn evaluate(
         basis: "executed pinned research profile rule".into(),
         inputs: a.inputs.iter().map(|i| i.target).collect(),
     });
-    Ok(vec![conclusion])
+    Ok(conclusion)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_micrometres;
+
+    #[test]
+    fn signed_millimetres_preserve_the_full_micrometre_range() {
+        for (value, expected) in [
+            (i64::MIN, "-9223372036854775.808"),
+            (-1001, "-1.001"),
+            (-1000, "-1.000"),
+            (-999, "-0.999"),
+            (-125, "-0.125"),
+            (-1, "-0.001"),
+            (0, "0.000"),
+            (1, "0.001"),
+            (1000, "1.000"),
+            (i64::MAX, "9223372036854775.807"),
+        ] {
+            assert_eq!(format_micrometres(value), expected);
+        }
+    }
 }

@@ -5,7 +5,7 @@ use naome_protocol::{
         Archive, Snapshot,
         sharing::{MAX_MANIFEST_PARENTS, MAX_MEMBER_BYTES, MAX_MEMBERS, Member, Replica},
     },
-    wire::{Format, Id},
+    wire::Id,
 };
 
 fn replica(source: &Archive, s: &Snapshot) -> Result<Replica> {
@@ -16,7 +16,7 @@ fn replica(source: &Archive, s: &Snapshot) -> Result<Replica> {
             packet.id,
             Member {
                 id: packet.id,
-                blob_access: packet.id.format().is_none().then_some(packet.access),
+                blob_access: (!packet.id.is_record()).then_some(packet.access),
                 bytes: hex::decode(packet.hex)?,
             },
         )?;
@@ -100,7 +100,7 @@ fn selection_rejects_denied_and_unavailable_dependencies() -> Result<()> {
             serde_json::json!({}),
             vec![profile::link("source", dependency)],
         )?;
-        let root = archive.document(&record, Format::A, public)?;
+        let root = archive.document(&record, public)?;
         let err = archive
             .selected_snapshot("selected", Default::default(), [root].into())
             .unwrap_err();
@@ -185,6 +185,42 @@ fn frames_must_match_the_requested_identity_and_inventory_before_commit() -> Res
 }
 
 #[test]
+fn replica_verifies_an_archived_ed25519_attestation() -> Result<()> {
+    // Issued by nao at 790df3b using ed25519-dalek 2.2.0.
+    let source = Archive::memory()?;
+    let access = Id::blob(PUBLIC);
+    let target = source.blob(b"archived calibration", access)?;
+    let issuer = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+    let signature = concat!(
+        "d2d9023ff0168b9b26d9465ef88e869750b0d0e72afddc6c22c55b070cfbfd8e",
+        "c711a53eb0d3e14b89d7dee7b05ff457fab84d693c43ca43f7cc4ac84445f50e"
+    );
+    let document = profile::Document::new(
+        profile::Kind::Attestation,
+        issuer,
+        "bench",
+        serde_json::json!({"scheme":"Ed25519","role":"calibration","context":"research-policy","signature":signature}),
+        vec![profile::link("signed-original", target)],
+    )?;
+    let attestation = source.document(&document, access)?;
+    assert_eq!(
+        attestation.to_string(),
+        "1:0:a4e892c857df54e495a12583d4fc3718a6d2ec97c04e2cf840384e882427e63f"
+    );
+    let snapshot = source.snapshot("signed", Default::default())?;
+    let peer = Archive::memory()?;
+    let head = replica(&source, &snapshot)?.commit(&peer)?;
+    profile::verify_attestation(
+        &peer.read_head(head, attestation, "read")?,
+        target,
+        "bench",
+        "calibration",
+        "research-policy",
+        &[issuer.to_owned()].into(),
+    )
+}
+
+#[test]
 fn access_conflicts_and_bad_signatures_roll_back_the_whole_release() -> Result<()> {
     let source = Archive::memory()?;
     let dest = Archive::memory()?;
@@ -202,13 +238,13 @@ fn access_conflicts_and_bad_signatures_roll_back_the_whole_release() -> Result<(
         id,
         "bench",
         "calibration",
-        "research-policy-1",
+        "research-policy",
         &ed25519_dalek::SigningKey::from_bytes(&[1; 32]),
     )?;
     attestation
         .fields
         .insert("signature".into(), "00".repeat(64).into());
-    source.document(&attestation, Format::A, public)?;
+    source.document(&attestation, public)?;
     let forged = source.snapshot("bad signature", Default::default())?;
     assert!(source.release(forged.id()?).is_err());
     let clean = Archive::memory()?;
@@ -227,8 +263,8 @@ fn an_authentic_but_unadmitted_correction_does_not_change_the_judgment() -> Resu
     };
     let source = Archive::memory()?;
     let dest = Archive::memory()?;
-    let case = fixture::seed(&source, Format::A)?;
-    let notice = fixture::notice(&source, Format::A, case.calibration, 80, 9)?;
+    let case = fixture::seed(&source)?;
+    let notice = fixture::notice(&source, case.calibration, 80, 9)?;
     let s = source.snapshot("other laboratory", [case.published].into())?;
     source.release(s.id()?)?;
     replica(&source, &source.released_manifest(s.id()?)?)?.commit(&dest)?;
@@ -250,7 +286,7 @@ fn record_access_comes_from_the_envelope() -> Result<()> {
         serde_json::json!({}),
         vec![],
     )?;
-    let id = source.document(&doc, Format::A, access)?;
+    let id = source.document(&doc, access)?;
     let snapshot = source.snapshot("lab", Default::default())?;
     let head = snapshot.id()?;
     source.release(head)?;
@@ -258,7 +294,7 @@ fn record_access_comes_from_the_envelope() -> Result<()> {
     let mut inconsistent = source.released_member(head, id)?;
     inconsistent.blob_access = Some(Id::blob(PUBLIC));
     assert!(receiver.accept(id, inconsistent).is_err());
-    let promoted = doc.encode(Id::blob(PUBLIC))?.encode(Format::A);
+    let promoted = doc.encode(Id::blob(PUBLIC))?.encode();
     assert!(
         receiver
             .accept(
@@ -303,7 +339,7 @@ fn selected_records_can_be_transferred_before_their_access_descriptor() -> Resul
             serde_json::json!({"index": n}),
             vec![],
         )?;
-        records.insert(source.document(&doc, Format::A, Id::blob(PUBLIC))?);
+        records.insert(source.document(&doc, Id::blob(PUBLIC))?);
     }
     let selected = source.selected_snapshot("selected", Default::default(), records.clone())?;
     let target = selected.id()?;

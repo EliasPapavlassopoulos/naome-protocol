@@ -2,13 +2,12 @@ mod profiles;
 
 use super::{EvidenceView, ReadInventory};
 use crate::{
-    migration::Equivalence,
     profile::{Document, Kind, Link},
     store::{Archive, Closure, Snapshot},
     wire::Id,
 };
 use anyhow::Result;
-use profiles::Scope;
+use profiles::{Scope, Selector};
 use std::collections::{BTreeMap, BTreeSet};
 
 const ACTION: &str = "correct-input";
@@ -22,8 +21,8 @@ pub(crate) enum CorrectionImpact {
 }
 
 pub(crate) struct DependencyCorrection {
-    source: BTreeSet<Id>,
-    scope: Option<Scope>,
+    source: Id,
+    scope: Option<Selector>,
 }
 
 impl DependencyCorrection {
@@ -34,44 +33,25 @@ impl DependencyCorrection {
 
     pub(crate) fn parse(
         notice: &Document,
-        store: &Archive,
-        snapshot: &Snapshot,
-        aliases: &Equivalence,
-        scope_invalid: bool,
+        horizon: &crate::store::InventoryReader<'_>,
     ) -> Result<Self> {
         anyhow::ensure!(Self::is_correction(notice), "expected an input correction");
-        let mixed_notice = notice.roles("calibration").next().is_some();
-        anyhow::ensure!(
-            scope_invalid || !mixed_notice,
-            "input correction cannot also target a calibration notice branch"
-        );
-        let source = aliases.endpoints(notice.one("source-version")?);
-        let source_readable = source
-            .iter()
-            .any(|&id| store.readable(snapshot, id).is_ok());
-        let evidence_readable = notice.one("evidence").is_ok_and(|id| {
-            aliases
-                .members(id)
-                .any(|id| store.readable(snapshot, id).is_ok())
-        });
-        Ok(Self::from_evidence(
-            notice,
-            source,
-            source_readable && evidence_readable,
-        ))
-    }
-
-    pub(super) fn from_evidence(notice: &Document, source: BTreeSet<Id>, readable: bool) -> Self {
-        let scope = if readable && notice.roles("calibration").next().is_none() {
-            notice.field("coverage").ok()
-        } else {
-            None
-        };
-        Self { source, scope }
-    }
-
-    fn source_version(&self, id: Id) -> bool {
-        self.source.contains(&id)
+        let source = notice.one("source-version")?;
+        let source_readable = horizon.readable(source).is_ok();
+        let evidence_readable = notice
+            .one("evidence")
+            .is_ok_and(|id| horizon.readable(id).is_ok());
+        let scope =
+            if source_readable && evidence_readable && notice.roles("calibration").next().is_none()
+            {
+                notice
+                    .field::<Scope>("coverage")
+                    .ok()
+                    .and_then(|scope| scope.bind(notice, |id| horizon.readable(id).is_ok()))
+            } else {
+                None
+            };
+        Ok(Self { source, scope })
     }
 
     fn dependency_edge(document: &Document, edge: &Link) -> bool {
@@ -82,16 +62,24 @@ impl DependencyCorrection {
             )
     }
 
-    fn edge_impact(&self, edge: &Link) -> Option<CorrectionImpact> {
-        self.source_version(edge.target).then(|| {
-            let input = (edge.role == "source-input")
-                .then(|| serde_json::from_str(&edge.qualifier).ok())
-                .flatten();
-            match (&self.scope, input) {
-                (Some(correction), Some(usage)) => correction.overlap(&usage),
-                _ => CorrectionImpact::Open,
-            }
-        })
+    fn edge_impact(
+        &self,
+        document: &Document,
+        edge: &Link,
+        readable: impl FnOnce(Id) -> bool,
+    ) -> Option<CorrectionImpact> {
+        if edge.target != self.source {
+            return None;
+        }
+        let impact = match (&self.scope, edge.role.as_str()) {
+            (Some(correction), "source-input") => serde_json::from_str::<Scope>(&edge.qualifier)
+                .ok()
+                .and_then(|scope| scope.bind(document, readable))
+                .map(|usage| correction.overlap(&usage))
+                .unwrap_or(CorrectionImpact::Open),
+            _ => CorrectionImpact::Open,
+        };
+        Some(impact)
     }
 
     pub(crate) fn downstream(
@@ -102,7 +90,7 @@ impl DependencyCorrection {
         frontier: &mut BTreeSet<Id>,
     ) -> BTreeMap<Id, CorrectionImpact> {
         self.trace_documents(&inventory.documents, frontier, |id| {
-            if id.format().is_some() {
+            if id.is_record() {
                 inventory.documents.contains_key(&id)
             } else {
                 store.readable(snapshot, id).is_ok()
@@ -122,12 +110,7 @@ impl DependencyCorrection {
         let mut dependents = BTreeMap::<Id, Vec<Id>>::new();
         let mut checked = BTreeSet::new();
         for (&id, document) in docs {
-            if self.source_version(id)
-                || matches!(
-                    document.kind,
-                    Kind::Notice | Kind::Mapping | Kind::Attestation | Kind::Policy
-                )
-            {
+            if id == self.source {
                 continue;
             }
             for edge in &document.inputs {
@@ -137,7 +120,7 @@ impl DependencyCorrection {
                 if checked.insert(edge.target) && !available(edge.target) {
                     frontier.insert(edge.target);
                 }
-                if let Some(impact) = self.edge_impact(edge) {
+                if let Some(impact) = self.edge_impact(document, edge, &mut available) {
                     let stored = impacts.entry(id).or_insert(impact);
                     *stored = (*stored).max(impact);
                 } else {
@@ -145,6 +128,13 @@ impl DependencyCorrection {
                 }
             }
         }
+        Self::propagate(impacts, dependents)
+    }
+
+    fn propagate(
+        mut impacts: BTreeMap<Id, CorrectionImpact>,
+        dependents: BTreeMap<Id, Vec<Id>>,
+    ) -> BTreeMap<Id, CorrectionImpact> {
         let mut pending: Vec<_> = impacts.keys().copied().collect();
         while let Some(parent) = pending.pop() {
             let impact = impacts[&parent];
@@ -168,56 +158,83 @@ impl DependencyCorrection {
 
     pub(crate) fn exposure(
         &self,
-        view: &EvidenceView<'_>,
+        view: &EvidenceView<'_, '_>,
         roots: &[Id],
         premises: &Closure,
     ) -> Result<CorrectionImpact> {
-        if premises.frontier.is_empty() && self.source.is_disjoint(&premises.visited) {
-            return Ok(CorrectionImpact::Outside);
-        }
+        self.exposure_where(view, roots, premises, |_, _| true)
+    }
+
+    pub(crate) fn exposure_where(
+        &self,
+        view: &EvidenceView<'_, '_>,
+        roots: &[Id],
+        premises: &Closure,
+        follow: impl Fn(Id, &Link) -> bool,
+    ) -> Result<CorrectionImpact> {
         let mut impact = CorrectionImpact::Outside;
+        self.visit_exposure(view, roots, premises, follow, |_, direct, _| {
+            impact = impact.max(direct);
+            impact != CorrectionImpact::Affected
+        })?;
+        Ok(impact)
+    }
+
+    /// Visit each reachable dependency once. The visitor can stop on a decisive
+    /// overlap or retain the edges to attribute an impact to several roots.
+    fn visit_exposure(
+        &self,
+        view: &EvidenceView<'_, '_>,
+        roots: &[Id],
+        premises: &Closure,
+        follow: impl Fn(Id, &Link) -> bool,
+        mut visit: impl FnMut(Id, CorrectionImpact, &[Id]) -> bool,
+    ) -> Result<()> {
+        if premises.frontier.is_empty() && !premises.visited.contains(&self.source) {
+            return Ok(());
+        }
         let mut seen = BTreeSet::new();
         let mut pending = roots.to_vec();
         while let Some(id) = pending.pop() {
             if !seen.insert(id) {
                 continue;
             }
+            let mut impact = CorrectionImpact::Outside;
+            let start = pending.len();
             if !premises.visited.contains(&id) {
                 // An unreadable record might lead to the corrected source. A blob has no outgoing edges.
-                if premises.frontier.contains_key(&id)
-                    && (id.format().is_some() || self.source_version(id))
-                {
+                if premises.frontier.contains_key(&id) && (id.is_record() || id == self.source) {
                     impact = impact.max(CorrectionImpact::Open);
                 }
-                continue;
-            }
-            if self.source_version(id) {
+            } else if id == self.source {
                 impact = impact.max(CorrectionImpact::Open);
-            } else if id.format().is_some() {
+            } else if id.is_record() {
                 let read;
                 let document = match view.inventory.documents.get(&id) {
                     Some(document) => document,
                     None => {
-                        read = view.store.read(view.snapshot, id, "read")?;
+                        read = view.horizon.read(id)?;
                         &read
                     }
                 };
                 for edge in &document.inputs {
-                    if !Self::dependency_edge(document, edge) {
+                    if !Self::dependency_edge(document, edge) || !follow(id, edge) {
                         continue;
                     }
-                    if let Some(direct) = self.edge_impact(edge) {
+                    if let Some(direct) =
+                        self.edge_impact(document, edge, |id| view.horizon.readable(id).is_ok())
+                    {
                         impact = impact.max(direct);
                     } else {
                         pending.push(edge.target);
                     }
                 }
             }
-            if impact == CorrectionImpact::Affected {
+            if !visit(id, impact, &pending[start..]) {
                 break;
             }
         }
-        Ok(impact)
+        Ok(())
     }
 }
 
@@ -231,22 +248,110 @@ pub(crate) fn correction_keys(policy: &Document) -> Result<CorrectionKeys> {
 }
 
 pub(crate) fn correction_signature(
-    view: &EvidenceView<'_>,
+    view: &EvidenceView<'_, '_>,
     keys: &CorrectionKeys,
     id: Id,
     notice: &Document,
 ) -> Option<Id> {
     let versions = keys.get(&notice.scope)?;
-    view.aliases
-        .members(notice.one("source-version").ok()?)
-        .find_map(|version| {
-            view.signature(
-                id,
-                &notice.scope,
-                "input-correction",
-                versions.get(&version)?,
-            )
+    view.signature(
+        id,
+        &notice.scope,
+        "input-correction",
+        versions.get(&notice.one("source-version").ok()?)?,
+    )
+}
+
+/// Corrections evaluated by a signed assessment on its own evidence and policy.
+pub(super) struct ForwardedCorrections {
+    pub(super) receipt: Id,
+    authorities: BTreeSet<(Id, Id)>,
+    arguments: BTreeSet<Id>,
+    witnesses: BTreeSet<super::SourceUse>,
+}
+
+impl ForwardedCorrections {
+    pub(super) fn from_argument(
+        view: &super::EvaluationContext<'_, '_>,
+        argument: &Document,
+    ) -> Option<Self> {
+        if argument.fields.get("method")?.as_str()? != "delegated" {
+            return None;
+        }
+        let receipt = argument.one("receipt").ok()?;
+        let document = view.doc(receipt, Kind::Assessment).ok()?;
+        let transcript: super::Receipt = document.field("original_transcript").ok()?;
+        if document.one("policy").ok() != Some(view.policy_id)
+            || !transcript.horizon_complete
+            || transcript.argument_evidence.is_empty()
+            || transcript.applicable_notices.is_empty()
+        {
+            return None;
+        }
+        view.signed(receipt, &document.scope, "assessor").ok()?;
+        let prior = view
+            .store
+            .linked_snapshot_in(view.horizon, document.one("snapshot").ok()?)
+            .ok()?;
+        let authorities = transcript
+            .checks
+            .iter()
+            .filter_map(|check| {
+                let [notice, signature] = check.inputs.as_slice() else {
+                    return None;
+                };
+                (check.test == "input correction authority"
+                    && check.status == super::Status::Pass
+                    && transcript.applicable_notices.contains(notice)
+                    && transcript.visible_notices.contains(notice)
+                    && prior.objects.contains(notice)
+                    && prior.objects.contains(signature))
+                .then_some((*notice, *signature))
+            })
+            .collect();
+        Some(Self {
+            receipt,
+            authorities,
+            arguments: transcript
+                .argument_evidence
+                .iter()
+                .map(|p| p.argument)
+                .collect(),
+            witnesses: transcript.contributing_sources(),
         })
+    }
+
+    pub(super) fn covers(
+        &self,
+        entry: &AdmittedCorrection,
+        view: &EvidenceView<'_, '_>,
+        argument: Id,
+        premises: &Closure,
+    ) -> Result<bool> {
+        if !self.authorities.contains(&(entry.id, entry.signature)) {
+            return Ok(false);
+        }
+        // Additional premises retain their own correction exposure at the new horizon.
+        let impact =
+            entry
+                .correction
+                .exposure_where(view, &[argument], premises, |owner, edge| {
+                    if owner != self.receipt {
+                        return true;
+                    }
+                    match edge.role.as_str() {
+                        "argument" => !self.arguments.contains(&edge.target),
+                        "source-witness" => !edge.qualifier.parse().is_ok_and(|source| {
+                            self.witnesses.contains(&super::SourceUse {
+                                record: edge.target,
+                                source,
+                            })
+                        }),
+                        _ => true,
+                    }
+                })?;
+        Ok(impact == CorrectionImpact::Outside)
+    }
 }
 
 pub(crate) struct AdmittedCorrection {
@@ -255,10 +360,90 @@ pub(crate) struct AdmittedCorrection {
     pub correction: DependencyCorrection,
 }
 
+impl AdmittedCorrection {
+    /// Apply the common premises to every alternative and propagate local impacts
+    /// only to the cases that use them, including when reviews share ancestry.
+    pub(super) fn review_cases(
+        &self,
+        view: &EvidenceView<'_, '_>,
+        reviews: &super::ReviewDependencies,
+        premises: &Closure,
+        out: &mut super::Receipt,
+        pending: &mut BTreeSet<Id>,
+    ) -> Result<bool> {
+        let mut roots = vec![reviews.argument];
+        for (&condition, records) in &reviews.cases {
+            roots.push(condition);
+            roots.extend(records);
+        }
+        let mut direct = BTreeMap::new();
+        let mut dependents = BTreeMap::<Id, Vec<Id>>::new();
+        self.correction.visit_exposure(
+            view,
+            &roots,
+            premises,
+            |id, edge| reviews.shared_edge(id, edge),
+            |id, impact, children| {
+                if impact != CorrectionImpact::Outside {
+                    direct.insert(id, impact);
+                }
+                for child in children {
+                    dependents.entry(*child).or_default().push(id);
+                }
+                true
+            },
+        )?;
+        let impacts = DependencyCorrection::propagate(direct, dependents);
+        let shared = impacts.get(&reviews.argument).copied().unwrap_or_default();
+        let mut attributed = false;
+        for (condition, records) in &reviews.cases {
+            let impact = records
+                .iter()
+                .chain([condition])
+                .filter_map(|id| impacts.get(id))
+                .copied()
+                .fold(shared, CorrectionImpact::max);
+            let condition = *condition;
+            let inputs = [
+                self.id,
+                self.signature,
+                reviews.argument,
+                reviews.profile,
+                condition,
+            ];
+            match impact {
+                CorrectionImpact::Outside => continue,
+                CorrectionImpact::Affected => {
+                    out.applicable_notices.insert(self.id);
+                    out.check(
+                        "input correction applicability",
+                        super::Status::Pass,
+                        "admitted correction overlaps this review alternative",
+                        &inputs,
+                    );
+                }
+                CorrectionImpact::Open => {
+                    out.unknown(
+                        "input correction applicability",
+                        "review alternative cannot exclude the corrected source scope",
+                        &inputs,
+                    );
+                }
+            }
+            pending.insert(condition);
+            attributed = true;
+        }
+        if attributed {
+            out.obligations
+                .insert("reassess the indicated review alternatives".into());
+        }
+        Ok(attributed)
+    }
+}
+
 pub(crate) fn admitted_corrections(
-    view: &EvidenceView<'_>,
+    view: &EvidenceView<'_, '_>,
     keys: &CorrectionKeys,
-    scope_invalid: bool,
 ) -> Result<Vec<AdmittedCorrection>> {
     let mut admitted = Vec::new();
     if !keys.is_empty() {
@@ -271,13 +456,7 @@ pub(crate) fn admitted_corrections(
                 admitted.push(AdmittedCorrection {
                     id,
                     signature,
-                    correction: DependencyCorrection::parse(
-                        notice,
-                        view.store,
-                        view.snapshot,
-                        view.aliases,
-                        scope_invalid,
-                    )?,
+                    correction: DependencyCorrection::parse(notice, view.horizon)?,
                 });
             }
         }

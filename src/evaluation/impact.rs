@@ -1,15 +1,14 @@
 use super::{
     EvidenceView, ReadInventory,
     calibration_identity::CalibrationIdentities,
-    correction::{MeasurementUse, Notice, WithdrawalRules},
+    correction::{MeasurementUse, Notice},
     dependency_correction::{
         CorrectionImpact, DependencyCorrection, correction_keys, correction_signature,
     },
     inventory::UnscannedRecords,
 };
 use crate::{
-    migration::Equivalence,
-    profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind},
+    profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind, RESEARCH_POLICY},
     store::{Archive, Snapshot},
     wire::Id,
 };
@@ -25,27 +24,17 @@ impl Archive {
         &self,
         head: Id,
         notice: Id,
-        mappings: &[Id],
         budget: usize,
         policy: Option<Id>,
         compact: bool,
     ) -> Result<Value> {
         self.with_read_view(|| {
-            let head = self.current_head_id(head)?;
-            let (impact, tail) = if let Some(report) =
-                self.indexed_input_impact(head, notice, mappings, budget, policy)?
-            {
-                (report, None)
-            } else {
-                self.scan_impact(
-                    &self.active_head(head)?,
-                    notice,
-                    mappings,
-                    budget,
-                    policy,
-                    compact,
-                )?
-            };
+            let (impact, tail) =
+                if let Some(report) = self.indexed_input_impact(head, notice, budget, policy)? {
+                    (report, None)
+                } else {
+                    self.scan_impact(&self.head(head)?, notice, budget, policy, compact)?
+                };
             impact_json(head, impact, tail, compact)
         })
     }
@@ -54,14 +43,10 @@ impl Archive {
         &self,
         head: Id,
         notice: Id,
-        mappings: &[Id],
         budget: usize,
         policy: Option<Id>,
     ) -> Result<Option<Impact>> {
-        if !mappings.is_empty()
-            || !(1..=100_000).contains(&budget)
-            || self.custody_head(head).is_err()
-        {
+        if !(1..=100_000).contains(&budget) || self.custody_head(head).is_err() {
             return Ok(None);
         }
         let n = self.read_head(head, notice, "read")?;
@@ -78,25 +63,14 @@ impl Archive {
             return Ok(None);
         }
         let mut docs = BTreeMap::new();
-        for id in route
-            .dependents
-            .iter()
-            .copied()
-            .filter(|id| id.format().is_some())
-        {
+        for id in route.dependents.iter().copied().filter(|id| id.is_record()) {
             docs.insert(id, self.read_head(head, id, "read")?);
         }
-        // A complete route proves local presence and public/read-only custody for all
-        // declared premises. The field profile separately requires an unambiguous evidence edge.
-        let evidence = n
-            .one("evidence")
-            .ok()
-            .is_some_and(|id| self.resolve_head(head, id, "read").is_ok());
-        let correction = DependencyCorrection::from_evidence(&n, [source].into(), evidence);
+        let correction = DependencyCorrection::parse(&n, &self.inventory_reader(head)?)?;
         let authority = if let Some(id) = policy {
             let policy = self.read_head(head, id, "read")?;
             ensure!(
-                policy.kind == Kind::Policy && policy.scope == "research-policy-1",
+                policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
                 "unsupported impact policy"
             );
             let keys = correction_keys(&policy)?;
@@ -110,7 +84,7 @@ impl Archive {
                                 notice,
                                 &n.scope,
                                 "input-correction",
-                                "research-policy-1",
+                                RESEARCH_POLICY,
                                 trusted,
                             )
                             .is_ok())
@@ -127,27 +101,20 @@ impl Archive {
         )?))
     }
 
-    pub fn impact(
-        &self,
-        s: &Snapshot,
-        notice: Id,
-        mappings: &[Id],
-        budget: usize,
-    ) -> Result<Impact> {
-        self.impact_with_policy(s, notice, mappings, budget, None)
+    pub fn impact(&self, s: &Snapshot, notice: Id, budget: usize) -> Result<Impact> {
+        self.impact_with_policy(s, notice, budget, None)
     }
 
     /// Trace a correction. An explicit recipient policy admits physical identity
-    /// links for this snapshot in addition to the format mappings.
+    /// links between independently recorded calibrations at this snapshot.
     pub fn impact_with_policy(
         &self,
         s: &Snapshot,
         notice: Id,
-        mappings: &[Id],
         budget: usize,
         policy: Option<Id>,
     ) -> Result<Impact> {
-        self.impact_report(s, notice, mappings, budget, policy, false)
+        self.impact_report(s, notice, budget, policy, false)
             .map(|(impact, _)| impact)
     }
 
@@ -156,11 +123,10 @@ impl Archive {
         &self,
         s: &Snapshot,
         notice: Id,
-        mappings: &[Id],
         budget: usize,
         policy: Option<Id>,
     ) -> Result<Value> {
-        let (impact, unscanned) = self.impact_report(s, notice, mappings, budget, policy, true)?;
+        let (impact, unscanned) = self.impact_report(s, notice, budget, policy, true)?;
         impact_json(s.id()?, impact, unscanned, true)
     }
 
@@ -168,18 +134,15 @@ impl Archive {
         &self,
         s: &Snapshot,
         notice: Id,
-        mappings: &[Id],
         budget: usize,
         policy: Option<Id>,
         compact: bool,
     ) -> Result<(Impact, Option<UnscannedRecords>)> {
         self.with_read_view(|| {
-            if let Some(impact) =
-                self.indexed_input_impact(s.id()?, notice, mappings, budget, policy)?
-            {
+            if let Some(impact) = self.indexed_input_impact(s.id()?, notice, budget, policy)? {
                 Ok((impact, None))
             } else {
-                self.scan_impact(s, notice, mappings, budget, policy, compact)
+                self.scan_impact(s, notice, budget, policy, compact)
             }
         })
     }
@@ -188,31 +151,31 @@ impl Archive {
         &self,
         s: &Snapshot,
         notice: Id,
-        mappings: &[Id],
         budget: usize,
         policy: Option<Id>,
         compact: bool,
     ) -> Result<(Impact, Option<UnscannedRecords>)> {
         let n = self.read(s, notice, "read")?;
         ensure!(n.kind == Kind::Notice, "expected notice");
-        let mut eq = Equivalence::default();
-        for &m in mappings {
-            eq.add(self.verify_mapping(s, m)?);
-        }
         let correction_notice = Notice(&n);
         let input_correction = DependencyCorrection::is_correction(&n)
-            .then(|| DependencyCorrection::parse(&n, self, s, &eq, true))
+            .then(|| {
+                DependencyCorrection::parse(
+                    &n,
+                    &crate::store::InventoryReader::materialized(self, s),
+                )
+            })
             .transpose()?;
         let calibration = input_correction.is_none() && n.roles("calibration").next().is_some();
         let (initial, correction) = if calibration {
             (
-                eq.endpoints(n.one("calibration")?),
+                BTreeSet::from([n.one("calibration")?]),
                 Some(correction_notice.calibration_limits()?),
             )
         } else if input_correction.is_some() {
             (BTreeSet::new(), None)
         } else {
-            let targets = correction_notice.target_endpoints(&eq);
+            let targets = correction_notice.target_endpoints();
             ensure!(!targets.is_empty(), "missing notice target");
             (targets, None)
         };
@@ -231,14 +194,13 @@ impl Archive {
         {
             let policy = self.read(s, policy_id, "read")?;
             ensure!(
-                policy.kind == Kind::Policy && policy.scope == "research-policy-1",
+                policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
                 "unsupported impact policy"
             );
             let evidence = EvidenceView {
                 store: self,
-                snapshot: s,
+                horizon: &crate::store::InventoryReader::materialized(self, s),
                 inventory: &inventory,
-                aliases: &eq,
             };
             if input_correction.is_some() {
                 correction_authority =
@@ -272,23 +234,17 @@ impl Archive {
         let argument_excluded = |id: Id, argument: &Document| {
             !foreign_uses.contains(&id)
                 && argument.kind == Kind::Argument
-                && MeasurementUse::for_argument(
-                    argument,
-                    |id| docs.get(&id),
-                    WithdrawalRules::Scoped,
+                && MeasurementUse::for_argument(argument, |id| docs.get(&id)).is_some_and(
+                    |measurement| {
+                        correction_notice.excludes_current_withdrawal(&argument.scope, measurement)
+                    },
                 )
-                .is_some_and(|measurement| {
-                    correction_notice.excludes_current_withdrawal(&argument.scope, measurement)
-                })
         };
         let mut dependents = BTreeMap::<Id, Vec<Id>>::new();
         let mut excluded_uses = BTreeSet::new();
         let mut direct = BTreeSet::new();
         for (&id, d) in docs {
-            if matches!(
-                d.kind,
-                Kind::Notice | Kind::Mapping | Kind::Attestation | Kind::Policy
-            ) {
+            if matches!(d.kind, Kind::Notice | Kind::Attestation | Kind::Policy) {
                 continue;
             }
             // A different differential bias can change scores and bounds while arithmetic replay passes.
@@ -302,10 +258,7 @@ impl Archive {
                 let excluded = match d.kind {
                     Kind::Argument => argument_excluded(id, d),
                     Kind::Occurrence if d.fields.contains_key("gauge") => correction_notice
-                        .excludes_current_withdrawal(
-                            &d.scope,
-                            MeasurementUse::from_reading(d, WithdrawalRules::Scoped),
-                        ),
+                        .excludes_current_withdrawal(&d.scope, MeasurementUse::from_reading(d)),
                     Kind::Assessment => {
                         let mut arguments = d.roles("argument").peekable();
                         arguments.peek().is_some()

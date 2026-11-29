@@ -1,0 +1,1268 @@
+#![cfg(feature = "cli")]
+
+use anyhow::{Result, ensure};
+use naome_protocol::{
+    evaluation::{Query, Standing, Status, assess},
+    fixture::{self, fixture_key, put, sign},
+    profile::{Document, Kind, Link, PUBLIC, link},
+    store::Archive,
+    wire::Id,
+};
+use serde_json::{Value, json};
+use std::{fs, path::Path, process::Command};
+
+const SCOPE: &str = "bridge opening";
+const METHOD: &str = "reviewed-warrant";
+
+fn record(db: &Archive, kind: Kind, fields: Value, links: Vec<Link>) -> Result<Id> {
+    put(db, kind, "bridge", SCOPE, fields, links)
+}
+
+fn profile(db: &Archive, polarity: &str, criteria: Value) -> Result<Id> {
+    put(
+        db,
+        Kind::Profile,
+        "register interpretation",
+        METHOD,
+        json!({"predicate":"historical-attribution","polarity":polarity,"reviewer_role":"archivist","criteria":criteria}),
+        vec![],
+    )
+}
+
+fn policy(db: &Archive, profiles: &[Id], correction_source: Id) -> Result<Id> {
+    let key = |seed| hex::encode(fixture_key(seed).verifying_key().to_bytes());
+    put(
+        db,
+        Kind::Policy,
+        "recipient",
+        "research-policy",
+        json!({"acquisition_basis":"admitted-custody","keys":{"archivist":[key(10)]},
+               "source_required_for":["historical-attribution"],
+               "rules":{"dating":{"predicate":"historical-attribution","polarity":"pro","role":"archivist",
+                                   "scientific":["date"],"required":["date"],"exemptions":{}}},
+               "input_correction_keys":{SCOPE:{(correction_source.to_string()):[key(11)]}}}),
+        profiles
+            .iter()
+            .map(|&id| link("warrant-profile", id))
+            .collect(),
+    )
+}
+
+fn review(
+    claim: Id,
+    profile: Id,
+    source: Id,
+    locator: &str,
+    observation: &str,
+    reason: &str,
+) -> Result<Document> {
+    let mut citation = link("source-input", source);
+    citation.qualifier = locator.to_owned();
+    Document::new(
+        Kind::Assessment,
+        "bridge",
+        SCOPE,
+        json!({"criterion":"dating","status":"pass","observation":observation,"reason":reason,
+               "assumptions":["The cited edition faithfully transcribes the original."],
+               "limits":"This judgement covers only the dated entry."}),
+        vec![
+            link("claim", claim),
+            link("warrant-profile", profile),
+            citation,
+        ],
+    )
+}
+
+fn submit(db: &Archive, review: &Document, seed: u8) -> Result<(Id, Id)> {
+    let id = db.document(review, Id::blob(PUBLIC))?;
+    Ok((id, sign(db, id, SCOPE, "archivist", seed)?))
+}
+
+fn argument(db: &Archive, claim: Id, profile: Id, reviews: &[Id]) -> Result<Id> {
+    let mut edges = vec![link("claim", claim), link("warrant-profile", profile)];
+    edges.extend(reviews.iter().map(|&id| link("review", id)));
+    record(db, Kind::Argument, json!({"method":METHOD}), edges)
+}
+
+fn query(target: Id, policy: Id, arguments: &[Id]) -> Result<Query> {
+    Ok(serde_json::from_value(
+        json!({"target":target,"arguments":arguments,"policy":policy,"budget":1000}),
+    )?)
+}
+
+fn cli(path: &Path, args: &[&str]) -> Result<Value> {
+    let out = Command::new(env!("CARGO_BIN_EXE_nao"))
+        .current_dir(path)
+        .args(["--db", "trial.sqlite"])
+        .args(args)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+fn assess_cli(archive_dir: &Path, head: Id, q: &Query, explain: bool) -> Result<Value> {
+    fs::write(archive_dir.join("q.json"), serde_json::to_vec(q)?)?;
+    let head = head.to_string();
+    let mut args = vec!["assess", &head, "q.json"];
+    if explain {
+        args.push("--explain-warrants");
+    }
+    cli(archive_dir, &args)
+}
+
+#[test]
+fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_claims() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let db = Archive::open(root.join("trial.sqlite"))?;
+    let calibration = fixture::seed(&db)?;
+    let physical = assess_cli(root, calibration.s0, &calibration.queries[2], true)?;
+    assert_eq!(physical["receipt"]["result"], "supported");
+    assert!(
+        physical["receipt"]["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b.get("joint").is_some())
+    );
+    assert_eq!(
+        physical["receipt"]["argument_evidence"][0]["basis"],
+        "computed"
+    );
+    assert!(
+        physical["warrant_records"]
+            .as_object()
+            .unwrap()
+            .contains_key(&calibration.queries[2].arguments[0].to_string())
+    );
+
+    let public = Id::blob(PUBLIC);
+    let minutes = db.blob(
+        b"Resolution 12. Council orders the bridge opened on 1 June.",
+        public,
+    )?;
+    let register = db.blob(b"date,event\n1 June,bridge opened\n", public)?;
+    let warrant = profile(
+        &db,
+        "pro",
+        json!({"dating":"Does the cited entry document the event in the claim on the stated date?"}),
+    )?;
+    let policy = policy(&db, &[warrant], register)?;
+    let claim = |text| {
+        record(
+            &db,
+            Kind::Claim,
+            json!({"predicate":"historical-attribution","proposition":text}),
+            vec![],
+        )
+    };
+    let order = claim("The council ordered the bridge opened on 1 June.")?;
+    let opening = claim("The bridge opened on 1 June.")?;
+    let council = review(
+        order,
+        warrant,
+        minutes,
+        "folio 4, resolution 12",
+        "The entry records a council resolution.",
+        "The decision fixes the intended date. It gives no observation of an opening.",
+    )?;
+    let (order_review, order_signature) = submit(&db, &council, 10)?;
+    let order_arg = argument(&db, order, warrant, &[order_review])?;
+    let order_query = query(order, policy, &[order_arg])?;
+    let extent = json!({"profile":"table-rows","selector":{"ranges":[[0,1]],"columns":["date"]}});
+    let watch = review(
+        opening,
+        warrant,
+        register,
+        &extent.to_string(),
+        "The watch register records the opening on 1 June.",
+        "The dated event entry records the action as carried out.",
+    )?;
+    let (watch_review, _) = submit(&db, &watch, 10)?;
+    let watch_arg = argument(&db, opening, warrant, &[watch_review])?;
+    let watch_query = query(opening, policy, &[watch_arg])?;
+    let mut minutes_on_opening = review(
+        opening,
+        warrant,
+        minutes,
+        "folio 4, resolution 12",
+        "The council ordered an opening on 1 June.",
+        "The resolution gives no evidence that the order was carried out.",
+    )?;
+    minutes_on_opening
+        .fields
+        .insert("status".into(), json!("unknown"));
+    let (minutes_review, _) = submit(&db, &minutes_on_opening, 10)?;
+    let minutes_arg = argument(&db, opening, warrant, &[minutes_review])?;
+    let signoff = record(
+        &db,
+        Kind::Assessment,
+        json!({"rule":"dating","test":"date","status":"pass"}),
+        vec![link("claim", opening)],
+    )?;
+    sign(&db, signoff, SCOPE, "archivist", 10)?;
+    let uncited = record(
+        &db,
+        Kind::Argument,
+        json!({"method":"signed-tests","rule":"dating"}),
+        vec![link("test", signoff), link("claim", opening)],
+    )?;
+    let mixed_query = query(opening, policy, &[watch_arg, uncited])?;
+    let initial = db.snapshot_id("sources", Default::default())?;
+    let open = assess_cli(
+        root,
+        initial,
+        &query(opening, policy, &[minutes_arg])?,
+        true,
+    )?;
+    assert_eq!(open["receipt"]["result"], "unresolved");
+    assert_eq!(
+        open["receipt"]["argument_evidence"][0]["reviews"][0]["status"],
+        "unknown"
+    );
+    let order_result = assess_cli(root, initial, &order_query, true)?;
+    let compact = assess_cli(root, initial, &order_query, false)?;
+    assert_eq!(compact["id"], order_result["id"]);
+    assert_eq!(compact["receipt"], order_result["receipt"]);
+    assert!(compact.get("warrant_records").is_none());
+    assert!(!compact.to_string().contains("The decision fixes"));
+    let trace = &compact["receipt"]["argument_evidence"][0]["reviews"][0];
+    assert_eq!(compact["receipt"]["result"], "supported");
+    assert_eq!(trace["signature"], json!(order_signature));
+    assert_eq!(trace["sources"], json!([minutes]));
+    assert_eq!(trace["review"], json!(order_review));
+    let details = &order_result["warrant_records"];
+    assert_eq!(
+        details[order_review.to_string()],
+        serde_json::to_value(&council)?
+    );
+    assert!(details[warrant.to_string()]["fields"]["criteria"]["dating"].is_string());
+    assert_eq!(
+        assess_cli(root, initial, &query(opening, policy, &[order_arg])?, false)?["receipt"]["result"],
+        "unresolved"
+    );
+    let opening_result = assess_cli(root, initial, &watch_query, true)?;
+    assert_eq!(opening_result["receipt"]["result"], "supported");
+
+    let mixed_result = assess_cli(root, initial, &mixed_query, false)?;
+    let contributions = &mixed_result["receipt"]["argument_evidence"];
+    assert_eq!(contributions[0]["result"], "supported");
+    assert_eq!(contributions[1]["result"], "unresolved");
+    assert_eq!(contributions[1]["source_required"], true);
+
+    let revised = db.blob(b"date,event\n1 July,bridge opened\n", public)?;
+    let notice = record(
+        &db,
+        Kind::Notice,
+        json!({"action":"correct-input","coverage":extent,"reason":"June was a transcription error."}),
+        vec![link("source-version", register), link("evidence", revised)],
+    )?;
+    sign(&db, notice, SCOPE, "input-correction", 11)?;
+    let amended = db.snapshot("amended watch register", [initial].into())?;
+    let after = amended.id()?.to_string();
+    let reader_dir = tempfile::tempdir()?;
+    let mut reader = Archive::open(reader_dir.path().join("trial.sqlite"))?;
+    let original_head = db.head(initial)?;
+    reader.import(&db.export(&original_head, "read")?)?;
+    reader.import(&db.export(&amended, "read")?)?;
+    assert_eq!(
+        reader.resolve_head(initial, register, "read")?,
+        b"date,event\n1 June,bridge opened\n"
+    );
+    assert_eq!(
+        assess_cli(reader_dir.path(), initial, &watch_query, true)?,
+        opening_result
+    );
+    for (original, standing) in [
+        (&order_result, "supported"),
+        (&opening_result, "unresolved"),
+        (&mixed_result, "unresolved"),
+    ] {
+        let id = original["id"].as_str().unwrap();
+        let successor = cli(root, &["reassess", id, "--head", &after])?;
+        assert_eq!(successor["receipt"]["result"], standing, "{successor}");
+        assert_eq!(successor["previous"], id);
+        assert_eq!(
+            successor["receipt"]["applicable_notices"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(notice)),
+            standing == "unresolved"
+        );
+        assert_eq!(
+            cli(
+                reader_dir.path(),
+                &["replay", id, "--head", &after, "--require-match"]
+            )?["matches"],
+            true
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn only_admitted_profiles_complete_signed_criteria_and_matching_sources_can_support_a_claim()
+-> Result<()> {
+    let db = Archive::memory()?;
+    let source = db.blob(b"original record", Id::blob(PUBLIC))?;
+    let pro = profile(&db, "pro", json!({"dating":"Check the recorded date."}))?;
+    let con = profile(
+        &db,
+        "con",
+        json!({"dating":"Check evidence for the contrary date."}),
+    )?;
+    let multiple = profile(
+        &db,
+        "pro",
+        json!({"dating":"Check the date.","identity":"Identify the edition."}),
+    )?;
+    let policy = policy(&db, &[pro, con, multiple], source)?;
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"historical-attribution"}),
+        vec![],
+    )?;
+    let make = |profile| {
+        review(
+            claim,
+            profile,
+            source,
+            "",
+            "Dated entry.",
+            "The entry specifies the event date.",
+        )
+    };
+    let valid = make(pro)?;
+    let (good, _) = submit(&db, &valid, 10)?;
+    let decide = |profile, ids: &[Id]| -> Result<_> {
+        let arg = argument(&db, claim, profile, ids)?;
+        assess(
+            &db,
+            &db.snapshot("review", Default::default())?,
+            &query(claim, policy, &[arg])?,
+        )
+    };
+    let denied = |result: naome_protocol::evaluation::Receipt, reason: &str| {
+        assert_eq!(result.result, Some(Standing::Unresolved));
+        assert!(
+            result.obligations.iter().any(|s| s.contains(reason)),
+            "{:?}",
+            result.obligations
+        );
+    };
+    let alien = profile(&db, "pro", json!({"dating":"Different edition criteria."}))?;
+    denied(
+        decide(alien, &[submit(&db, &make(alien)?, 10)?.0])?,
+        "not admitted",
+    );
+    denied(
+        decide(pro, &[submit(&db, &make(con)?, 10)?.0])?,
+        "does not match",
+    );
+    denied(
+        decide(multiple, &[submit(&db, &make(multiple)?, 10)?.0])?,
+        "missing review for identity",
+    );
+    let dating_review = make(multiple)?;
+    let mut identity_review = dating_review.clone();
+    identity_review
+        .fields
+        .insert("criterion".into(), json!("identity"));
+    let (identity, _) = submit(&db, &identity_review, 10)?;
+    let (dating, _) = submit(&db, &dating_review, 10)?;
+    let complete = decide(multiple, &[identity, dating])?;
+    assert_eq!(complete.result, Some(Standing::Supported));
+    assert_eq!(complete.argument_evidence[0].reviews.len(), 2);
+    let mut incomplete = dating_review;
+    incomplete.fields.remove("reason");
+    let partial = decide(multiple, &[identity, submit(&db, &incomplete, 10)?.0])?;
+    assert_eq!(partial.argument_evidence[0].reviews.len(), 1);
+    assert_eq!(partial.argument_evidence[0].reviews[0].review, identity);
+    denied(partial, "missing reason");
+    for (field, value, reason) in [
+        ("status", json!("unknown"), "left criterion dating open"),
+        ("reason", json!("  "), "missing review reason"),
+        ("criterion", json!("extra"), "does not match"),
+    ] {
+        let mut review = valid.clone();
+        review.fields.insert(field.into(), value);
+        denied(decide(pro, &[submit(&db, &review, 10)?.0])?, reason);
+    }
+    let mut other = valid.clone();
+    other.fields.insert(
+        "reason".into(),
+        json!("A different reading of the same entry."),
+    );
+    let (untrusted, _) = submit(&db, &other, 12)?;
+    denied(
+        decide(pro, &[untrusted])?,
+        "no admissible archivist signature",
+    );
+    submit(&db, &other, 10)?;
+    denied(decide(pro, &[good, untrusted])?, "duplicate criterion");
+    let mut without_source = valid.clone();
+    without_source.inputs.retain(|l| l.role != "source-input");
+    denied(
+        decide(pro, &[submit(&db, &without_source, 10)?.0])?,
+        "requires a cited source",
+    );
+    let mut fail = valid.clone();
+    fail.fields.insert("status".into(), json!("fail"));
+    let rejected = decide(pro, &[submit(&db, &fail, 10)?.0])?;
+    assert_eq!(rejected.result, Some(Standing::Unresolved));
+    let opposed = argument(&db, claim, con, &[submit(&db, &make(con)?, 10)?.0])?;
+    let supported = argument(&db, claim, pro, &[good])?;
+    let head = db.snapshot("disagreement", Default::default())?;
+    assert_eq!(
+        assess(&db, &head, &query(claim, policy, &[opposed])?)?.result,
+        Some(Standing::Refuted)
+    );
+    let contested = assess(&db, &head, &query(claim, policy, &[supported, opposed])?)?;
+    assert_eq!(contested.result, Some(Standing::Contested));
+    assert_eq!(
+        contested
+            .argument_evidence
+            .iter()
+            .map(|a| a.reviews.len())
+            .sum::<usize>(),
+        2
+    );
+    db.withdraw(source)?;
+    let missing = assess(&db, &head, &query(claim, policy, &[supported])?)?;
+    assert_eq!(missing.result, Some(Standing::Unresolved));
+    assert!(missing.frontier.contains(&source));
+    Ok(())
+}
+
+fn alternative(condition: Id, polarity: &str) -> Link {
+    let mut edge = link("alternative", condition);
+    edge.qualifier = polarity.into();
+    edge
+}
+
+#[test]
+fn bridge_ledger_preserves_planned_and_completed_readings_after_exchange() -> Result<()> {
+    check_interpretations_after_exchange(
+        "bridge ledger",
+        "The bridge opened on 3 June.",
+        "3 June: opening. Column heading lost.",
+        (
+            "The column records completed events.",
+            "The entry records the actual opening date.",
+        ),
+        (
+            "The column records planned events.",
+            "A plan leaves the execution date open.",
+            Status::Unknown,
+        ),
+    )
+}
+
+#[test]
+fn graph_connectivity_depends_on_the_missing_legend_after_exchange() -> Result<()> {
+    check_interpretations_after_exchange(
+        "graph",
+        "The three vertices form a connected graph.",
+        "AB present, AC absent, BC marked X. Legend lost.",
+        (
+            "X means an edge is present.",
+            "AB and BC connect all three vertices.",
+        ),
+        (
+            "X means the pair has not been inspected.",
+            "BC may be absent, leaving C isolated.",
+            Status::Unknown,
+        ),
+    )
+}
+
+#[test]
+fn survey_majority_depends_on_the_eligibility_of_blank_forms_after_exchange() -> Result<()> {
+    check_interpretations_after_exchange(
+        "survey",
+        "A majority of eligible households favours the proposal.",
+        "Six yes, four no, five blank. Form edition unknown.",
+        ("Blank forms are ineligible.", "Six of ten is a majority."),
+        (
+            "Blank forms are eligible nonresponses.",
+            "Six to eleven of fifteen may favour the proposal.",
+            Status::Unknown,
+        ),
+    )
+}
+
+#[test]
+fn an_incomplete_review_does_not_dispute_a_documented_rate_within_a_stratum() -> Result<()> {
+    check_interpretations_after_exchange(
+        "Charig et al., BMJ 1986, tables I and II",
+        "The observed success proportion for open procedures exceeds that for percutaneous treatment in the selected group.",
+        "Group 1: 81/87 and 234/270. Group 2: 192/263 and 55/80.",
+        ("Group 2", "192 times 80 exceeds 55 times 263."),
+        (
+            "Group 1",
+            "81 times 270 exceeds 234 times 87.",
+            Status::Pass,
+        ),
+    )
+}
+
+fn check_interpretations_after_exchange(
+    subject: &str,
+    proposition: &str,
+    evidence: &str,
+    (a, reason_a): (&str, &str),
+    (b, reason_b, second_status): (&str, &str, Status),
+) -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Archive::open(root.path().join("trial.sqlite"))?;
+    let public = Id::blob(PUBLIC);
+    let source = db.blob(evidence.as_bytes(), public)?;
+    let scope = "source interpretation";
+    let assumption = |proposition: &str| {
+        put(
+            &db,
+            Kind::Claim,
+            subject,
+            scope,
+            json!({"predicate":"source-interpretation","proposition":proposition}),
+            vec![],
+        )
+    };
+    let first = assumption(a)?;
+    let second = assumption(b)?;
+    let key = |seed| hex::encode(fixture_key(seed).verifying_key().to_bytes());
+    let profile = put(
+        &db,
+        Kind::Profile,
+        subject,
+        "reviewed-alternatives",
+        json!({"predicate":"interpretation","reviewer_role":"reviewer",
+                   "criteria":{"meaning":"Does the source warrant the claim under the named assumption?"}}),
+        vec![alternative(first, "pro"), alternative(second, "pro")],
+    )?;
+    let policy = put(
+        &db,
+        Kind::Policy,
+        subject,
+        "research-policy",
+        json!({
+            "source_required_for": ["interpretation"],
+            "keys": {"reviewer": [key(10)], "data-origin": [key(7)]}
+        }),
+        vec![link("warrant-profile", profile)],
+    )?;
+    let claim = put(
+        &db,
+        Kind::Claim,
+        subject,
+        scope,
+        json!({"predicate":"interpretation","proposition":proposition}),
+        vec![],
+    )?;
+    let signed_review = |condition, status, reason| -> Result<Id> {
+        let doc = Document::new(
+            Kind::Assessment,
+            subject,
+            scope,
+            json!({
+                "criterion": "meaning", "status": status, "observation": evidence,
+                "reason": reason, "assumptions": [], "limits": "Only under the cited interpretation."
+            }),
+            vec![
+                link("claim", claim),
+                link("warrant-profile", profile),
+                link("condition", condition),
+                link("source-input", source),
+            ],
+        )?;
+        let id = db.document(&doc, public)?;
+        sign(&db, id, scope, "reviewer", 10)?;
+        Ok(id)
+    };
+    let yes = signed_review(first, Status::Pass, reason_a)?;
+    let make = |reviews: &[Id]| -> Result<Id> {
+        let mut inputs = vec![link("claim", claim), link("warrant-profile", profile)];
+        inputs.extend(reviews.iter().map(|id| link("review", *id)));
+        let id = put(
+            &db,
+            Kind::Argument,
+            subject,
+            scope,
+            json!({"method":METHOD,"origin":"synthetic"}),
+            inputs,
+        )?;
+        sign(&db, id, scope, "data-origin", 7)?;
+        Ok(id)
+    };
+    let subset = make(&[yes])?;
+    let partial = db.snapshot("first review only", Default::default())?;
+    let second_review = signed_review(second, second_status, reason_b)?;
+    let full = make(&[yes, second_review])?;
+    let complete = db.snapshot("both reviews", [partial.id()?].into())?;
+
+    let full_result = if second_status == Status::Pass {
+        "supported"
+    } else {
+        "unresolved"
+    };
+    for (head, args, expected) in [
+        (&partial, vec![subset], "unresolved"),
+        (&complete, vec![full], full_result),
+        (&complete, vec![full, subset], full_result),
+        (&complete, vec![subset, full], full_result),
+    ] {
+        let peer = tempfile::tempdir()?;
+        let mut recipient = Archive::open(peer.path().join("trial.sqlite"))?;
+        recipient.import(&db.export(head, "read")?)?;
+        assert_eq!(
+            recipient.read(head, second_review, "read").is_ok(),
+            args.contains(&full)
+        );
+        let q = query(claim, policy, &args)?;
+        let result = assess_cli(peer.path(), head.id()?, &q, true)?;
+        assert_eq!(result, assess_cli(root.path(), head.id()?, &q, true)?);
+        let details = &result["warrant_records"];
+        assert_eq!(details[first.to_string()]["fields"]["proposition"], a);
+        assert_eq!(details[second.to_string()]["fields"]["proposition"], b);
+        let receipt = &result["receipt"];
+        assert_eq!(receipt["result"], expected, "{receipt}");
+        for proof in receipt["argument_evidence"].as_array().unwrap() {
+            let reviews = proof["reviews"].as_array().unwrap();
+            let complete = proof["argument"] == json!(full);
+            assert_eq!(reviews.len(), if complete { 2 } else { 1 });
+            assert_eq!(
+                proof["conditional_result"].as_str(),
+                if !complete || second_status == Status::Unknown {
+                    Some("supported")
+                } else {
+                    None
+                }
+            );
+            assert!(
+                reviews
+                    .iter()
+                    .any(|r| r["review"] == json!(yes) && r["condition"] == json!(first))
+            );
+        }
+        assert_eq!(
+            receipt["branches"].as_array().unwrap().len(),
+            2 * args.len()
+        );
+        let id = result["id"].as_str().unwrap().parse()?;
+        let assessed = recipient.snapshot("assessed", [head.id()?].into())?;
+        for (condition, expected) in [
+            (None, expected),
+            (Some(first), "supported"),
+            (Some(second), expected),
+        ] {
+            let label = recipient.label(&assessed, id, "synthetic", None, condition)?;
+            let labels = recipient.snapshot("labels", [assessed.id()?].into())?;
+            let stored = recipient.read(&labels, label, "read")?;
+            assert_eq!(stored.fields["value"], expected);
+            assert_eq!(stored.roles("condition").next(), condition);
+        }
+        assert!(recipient.replay_local_assessment(id)?.matches);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_review_is_valid_only_for_its_signed_case_and_declared_polarity() -> Result<()> {
+    use Standing::{Contested, Refuted, Supported, Unresolved};
+    let db = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let ledger = db.blob(b"Entry dates differ under the two calendars.", public)?;
+    let first = db.blob(b"Calendar A", public)?;
+    let second = db.blob(b"Calendar B", public)?;
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"historical-attribution"}),
+        vec![],
+    )?;
+    for (a, b, expected) in [
+        ("pro", "pro", Supported),
+        ("con", "con", Refuted),
+        ("pro", "con", Contested),
+    ] {
+        let profile = put(
+            &db,
+            Kind::Profile,
+            "date conventions",
+            "reviewed-alternatives",
+            json!({"predicate":"historical-attribution","reviewer_role":"archivist","criteria":{"dating":"Check the claimed opening date against the cited calendar."}}),
+            vec![alternative(first, a), alternative(second, b)],
+        )?;
+        let policy = policy(&db, &[profile], ledger)?;
+        let mut first_review = review(
+            claim,
+            profile,
+            ledger,
+            "",
+            "The ledger supplies a date.",
+            "The calendar conversion yields the declared polarity.",
+        )?;
+        first_review.inputs.push(link("condition", first));
+        let mut second_review = first_review.clone();
+        second_review.inputs.retain(|edge| edge.role != "condition");
+        second_review.inputs.push(link("condition", second));
+        let (signed_first, _) = submit(&db, &first_review, 10)?;
+        let unsigned_second = db.document(&second_review, public)?;
+        let decide = |reviews: &[Id]| -> Result<_> {
+            let arg = argument(&db, claim, profile, reviews)?;
+            assess(
+                &db,
+                &db.snapshot("review", Default::default())?,
+                &query(claim, policy, &[arg])?,
+            )
+        };
+        let unsigned = decide(&[signed_first, unsigned_second])?;
+        assert_eq!(unsigned.result, Some(Unresolved));
+        assert_eq!(
+            unsigned.argument_evidence[0].conditional_result,
+            Some(if a == "pro" { Supported } else { Refuted })
+        );
+        assert!(
+            unsigned
+                .obligations
+                .iter()
+                .any(|s| s.contains("no admissible archivist signature"))
+        );
+        let (signed_second, _) = submit(&db, &second_review, 10)?;
+        assert_eq!(
+            decide(&[signed_first, signed_second])?.result,
+            Some(expected)
+        );
+
+        if expected == Contested {
+            let mut invalid = second_review.clone();
+            invalid.inputs.retain(|edge| edge.role != "source-input");
+            invalid.inputs.push(link("source-input", second));
+            let circular = decide(&[signed_first, submit(&db, &invalid, 10)?.0])?;
+            assert_eq!(circular.result, Some(Unresolved));
+            assert_eq!(
+                circular.argument_evidence[0].conditional_result,
+                Some(Supported)
+            );
+            let unbound = review(
+                claim,
+                profile,
+                ledger,
+                "",
+                "Ledger date.",
+                "Unqualified review.",
+            )?;
+            for condition in [None, Some(ledger), Some(first)] {
+                let mut incorrect = unbound.clone();
+                incorrect
+                    .inputs
+                    .extend(condition.map(|id| link("condition", id)));
+                let rejected = decide(&[signed_first, submit(&db, &incorrect, 10)?.0])?;
+                assert_eq!(rejected.result, Some(Unresolved));
+                assert_eq!(rejected.argument_evidence[0].conditional_result, None);
+                assert!(rejected.branches.is_empty());
+                assert!(rejected.obligations.iter().any(|s| s.contains(
+                    if condition == Some(first) {
+                        "duplicate criterion review"
+                    } else {
+                        "does not match the declared alternatives"
+                    }
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_forwarded_review_retains_opposition_under_an_independent_assumption() -> Result<()> {
+    let db = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let source = db.blob(b"three independent date estimates", public)?;
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"historical-attribution"}),
+        vec![],
+    )?;
+    let make_argument = |method, mut edges: Vec<Link>| -> Result<Id> {
+        edges.push(link("claim", claim));
+        let id = record(
+            &db,
+            Kind::Argument,
+            json!({"method":method,"origin":"synthetic"}),
+            edges,
+        )?;
+        sign(&db, id, SCOPE, "data-origin", 7)?;
+        Ok(id)
+    };
+    let mut profiles = Vec::new();
+    let mut routes = Vec::new();
+    let mut withheld = Vec::new();
+    for (instrument, side) in [("first", "pro"), ("second", "con"), ("third", "pro")] {
+        let mut cases = Vec::new();
+        if instrument != "third" {
+            let open = db.blob(format!("withhold {instrument}").as_bytes(), public)?;
+            let used = db.blob(format!("admit {instrument}").as_bytes(), public)?;
+            cases.extend([alternative(used, side), alternative(open, side)]);
+            withheld.push(open);
+        }
+        let mut fields = json!({"predicate":"historical-attribution","reviewer_role":"archivist","criteria":{"dating":"Does this estimate favor the assigned date?"}});
+        let scope = if cases.is_empty() {
+            fields["polarity"] = json!(side);
+            METHOD
+        } else {
+            "reviewed-alternatives"
+        };
+        let used = cases.first().map(|edge| edge.target);
+        let profile = put(&db, Kind::Profile, instrument, scope, fields, cases)?;
+        profiles.push(profile);
+        let mut evidence = review(
+            claim,
+            profile,
+            source,
+            "",
+            "The register dates the event.",
+            "The admitted estimate supports the assigned polarity.",
+        )?;
+        evidence
+            .inputs
+            .extend(used.map(|condition| link("condition", condition)));
+        let (signed, _) = submit(&db, &evidence, 10)?;
+        routes.push(make_argument(
+            METHOD,
+            vec![link("warrant-profile", profile), link("review", signed)],
+        )?);
+    }
+    let key = |n| hex::encode(fixture_key(n).verifying_key().to_bytes());
+    let policy = put(
+        &db,
+        Kind::Policy,
+        "recipient",
+        "research-policy",
+        json!({"source_required_for":["historical-attribution"],"keys":{"archivist":[key(10)],"data-origin":[key(7)],"assessor":[key(4)]}}),
+        profiles
+            .into_iter()
+            .map(|p| link("warrant-profile", p))
+            .collect(),
+    )?;
+    let mut arguments = routes[..2].to_vec();
+    for _ in 0..3 {
+        let head = db.snapshot_id("evidence", Default::default())?;
+        let (pair, _) = db.assess_and_deposit(head, &query(claim, policy, &arguments)?)?;
+        let mut together = arguments.clone();
+        together.push(routes[2]);
+        let (all, receipt) = db.assess_and_deposit(head, &query(claim, policy, &together)?)?;
+        assert_eq!(receipt.result, Some(Standing::Contested));
+        let assessed = db.snapshot("assessed", [head].into())?;
+        for (condition, expected) in [(withheld[0], "contested"), (withheld[1], "supported")] {
+            let id = db.label(&assessed, all, "synthetic", None, Some(condition))?;
+            let labels = db.snapshot("labels", [assessed.id()?].into())?;
+            assert_eq!(db.read(&labels, id, "read")?.fields["value"], expected);
+        }
+        sign(&db, pair, SCOPE, "assessor", 4)?;
+        arguments = vec![make_argument("delegated", vec![link("receipt", pair)])?];
+    }
+    Ok(())
+}
+
+#[test]
+fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<()> {
+    let db = Archive::memory()?;
+    let source = db.blob(b"edition with two dated entries", Id::blob(PUBLIC))?;
+    let cells = [
+        db.blob(b"first row", Id::blob(PUBLIC))?,
+        db.blob(b"second row", Id::blob(PUBLIC))?,
+    ];
+    let extent = |row| json!({"profile":"table-rows","selector":{"ranges":[[row,row+1]],"columns":["date"]}});
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"historical-attribution"}),
+        vec![],
+    )?;
+    let warrant = put(
+        &db,
+        Kind::Profile,
+        "table",
+        "reviewed-alternatives",
+        json!({"predicate":"historical-attribution","reviewer_role":"archivist","criteria":{"dating":"Check the date in this entry."}}),
+        cells.iter().map(|&c| alternative(c, "pro")).collect(),
+    )?;
+    let key = |seed| hex::encode(fixture_key(seed).verifying_key().to_bytes());
+    let policy = put(
+        &db,
+        Kind::Policy,
+        "recipient",
+        "research-policy",
+        json!({"keys":{"archivist":[key(10)], "data-origin":[key(7)], "assessor":[key(4)]},
+               "input_correction_keys":{SCOPE:{(source.to_string()):[key(11)]}}}),
+        vec![link("warrant-profile", warrant)],
+    )?;
+    let mut reviews = Vec::new();
+    for (row, &cell) in cells.iter().enumerate() {
+        let mut doc = review(
+            claim,
+            warrant,
+            source,
+            &extent(row).to_string(),
+            "The date appears in the entry.",
+            "The entry matches the event.",
+        )?;
+        doc.inputs.push(link("condition", cell));
+        reviews.push(submit(&db, &doc, 10)?.0);
+    }
+    let submit_reviews = |records: &[Id]| -> Result<Id> {
+        let mut edges = vec![link("claim", claim), link("warrant-profile", warrant)];
+        edges.extend(records.iter().map(|&id| link("review", id)));
+        let id = record(
+            &db,
+            Kind::Argument,
+            json!({"method":METHOD,"origin":"inferred"}),
+            edges,
+        )?;
+        sign(&db, id, SCOPE, "data-origin", 7)?;
+        Ok(id)
+    };
+    let bundled = submit_reviews(&reviews)?;
+    let split = reviews
+        .iter()
+        .map(|id| submit_reviews(&[*id]))
+        .collect::<Result<Vec<_>>>()?;
+    let notice = record(
+        &db,
+        Kind::Notice,
+        json!({"action":"correct-input","coverage":extent(1)}),
+        vec![link("source-version", source), link("evidence", cells[1])],
+    )?;
+    sign(&db, notice, SCOPE, "input-correction", 11)?;
+    let head = db.snapshot("admitted correction", Default::default())?;
+    for args in [vec![bundled], split] {
+        let mut q = query(claim, policy, &args)?;
+        q.required_notices.push(notice);
+        let (receipt_id, receipt) = db.assess_and_deposit(head.id()?, &q)?;
+        assert_eq!(receipt.result, Some(Standing::Unresolved));
+        assert!(receipt.applicable_notices.contains(&notice));
+        let accepted: Vec<_> = receipt
+            .argument_evidence
+            .iter()
+            .flat_map(|p| &p.reviews)
+            .map(|r| r.review)
+            .collect();
+        assert_eq!(accepted, [reviews[0]]);
+        assert!(
+            receipt
+                .branches
+                .iter()
+                .any(|b| b["condition"] == json!(cells[0]) && b["result"] == "supported")
+        );
+        assert!(
+            receipt
+                .branches
+                .iter()
+                .all(|b| b["condition"] != json!(cells[1]) || b["result"] == "unresolved")
+        );
+        let assessed = db.snapshot("assessed", [head.id()?].into())?;
+        sign(&db, receipt_id, SCOPE, "assessor", 4)?;
+        let forward = record(
+            &db,
+            Kind::Argument,
+            json!({"method":"delegated","origin":"inferred"}),
+            vec![link("claim", claim), link("receipt", receipt_id)],
+        )?;
+        sign(&db, forward, SCOPE, "data-origin", 7)?;
+        let signed = db.snapshot_id("signed reassessment", [assessed.id()?].into())?;
+        let (forwarded, carried) =
+            db.assess_and_deposit(signed, &query(claim, policy, &[forward])?)?;
+        assert_eq!(carried.applicable_notices, receipt.applicable_notices);
+        let assessed = db.snapshot("direct and forwarded reassessment", [signed].into())?;
+        for receipt_id in [receipt_id, forwarded] {
+            let pending = db.label(&assessed, receipt_id, "inferred", None, Some(cells[1]))?;
+            let labeled = db.snapshot("pending label", [assessed.id()?].into())?;
+            assert_eq!(
+                db.read(&labeled, pending, "read")?.fields["value"],
+                "unresolved"
+            );
+            let label = db.label(&assessed, receipt_id, "inferred", None, Some(cells[0]))?;
+            let labeled = db.snapshot_id("labeled", [assessed.id()?].into())?;
+            for (feature, admitted) in [(cells[0], true), (reviews[1], false)] {
+                let request = serde_json::from_value(
+                    json!({"feature_cutoff":head.id()?,"label_head":labeled,
+                "policy":policy,"binary":false,"independent_roles":[],
+                "examples":[{"features":[feature],"label":label,"partition":"test"}]}),
+                )?;
+                assert_eq!(
+                    db.training_manifest(&request)?.included.contains(&label),
+                    admitted
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn selecting_a_case_preserves_the_typed_outcome_and_all_attested_origins() -> Result<()> {
+    let db = Archive::memory()?;
+    let source = db.blob(b"two tables of a numerical simulation", Id::blob(PUBLIC))?;
+    let cells = [
+        db.blob(b"table A", Id::blob(PUBLIC))?,
+        db.blob(b"table B", Id::blob(PUBLIC))?,
+    ];
+    let target = put(
+        &db,
+        Kind::Profile,
+        "coordinate",
+        "training-target",
+        json!({"target_type":"quantity","unit":"1"}),
+        vec![],
+    )?;
+    let profile = put(
+        &db,
+        Kind::Profile,
+        "transcription",
+        "reviewed-alternatives",
+        json!({"predicate":"training-target","reviewer_role":"archivist","criteria":{"dating":"Check the entry in the corresponding table."}}),
+        cells.iter().map(|&id| alternative(id, "pro")).collect(),
+    )?;
+    let key = |seed| hex::encode(fixture_key(seed).verifying_key().to_bytes());
+    let policy = put(
+        &db,
+        Kind::Policy,
+        "recipient",
+        "research-policy",
+        json!({"keys":{"archivist":[key(10)],"data-origin":[key(7)],"outcome":[key(8)],"assessor":[key(4)]}}),
+        vec![link("warrant-profile", profile)],
+    )?;
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"training-target"}),
+        vec![link("target-profile", target)],
+    )?;
+    let argument = |method, origin, mut edges: Vec<Link>| -> Result<Id> {
+        edges.push(link("claim", claim));
+        let id = record(
+            &db,
+            Kind::Argument,
+            json!({"method":method,"origin":origin}),
+            edges,
+        )?;
+        sign(&db, id, SCOPE, "data-origin", 7)?;
+        Ok(id)
+    };
+    let mut inputs = vec![link("warrant-profile", profile)];
+    for cell in cells {
+        let mut doc = review(
+            claim,
+            profile,
+            source,
+            "",
+            "The entry is present.",
+            "The printed table supplies a value.",
+        )?;
+        doc.inputs.push(link("condition", cell));
+        inputs.push(link("review", submit(&db, &doc, 10)?.0));
+    }
+    let table = argument(METHOD, "simulated", inputs)?;
+    let value = |ticks| json!({"kind":"quantity","ticks":ticks,"scale":1,"unit":"1"});
+    let report = |ticks| -> Result<Id> {
+        let event = record(
+            &db,
+            Kind::Occurrence,
+            json!({"target":value(ticks)}),
+            vec![link("target-profile", target)],
+        )?;
+        sign(&db, event, SCOPE, "outcome", 8)?;
+        argument("typed-outcome", "simulated", vec![link("outcome", event)])
+    };
+    let first = report(483)?;
+    let other = report(484)?;
+    let head = db.snapshot_id("review alone", Default::default())?;
+    let (review_id, _) = db.assess_and_deposit(head, &query(claim, policy, &[table])?)?;
+    sign(&db, review_id, SCOPE, "assessor", 4)?;
+    let forwarded_table = argument("delegated", "simulated", vec![link("receipt", review_id)])?;
+    for (args, expected, origin_count) in [
+        (vec![first, table], value(483), 3),
+        (vec![first, forwarded_table], value(483), 4),
+        (vec![first, other, forwarded_table], json!("contested"), 5),
+        (vec![first, other, table], json!("contested"), 4),
+    ] {
+        let head = db.snapshot_id("simulation", Default::default())?;
+        let (id, _) = db.assess_and_deposit(head, &query(claim, policy, &args)?)?;
+        sign(&db, id, SCOPE, "assessor", 4)?;
+        for origin in ["simulated", "observed"] {
+            let wrapper = argument("delegated", origin, vec![link("receipt", id)])?;
+            let signed = db.snapshot_id("delegation", [head].into())?;
+            let (forwarded, _) =
+                db.assess_and_deposit(signed, &query(claim, policy, &[wrapper])?)?;
+            let assessed = db.snapshot("assessed", [signed].into())?;
+            for case in cells {
+                let label = db.label(&assessed, forwarded, origin, None, Some(case));
+                if origin == "observed" {
+                    assert!(label.unwrap_err().to_string().contains("declared origin"));
+                    continue;
+                }
+                let label = label?;
+                let labeled = db.snapshot("conditional value", [assessed.id()?].into())?;
+                let doc = db.read(&labeled, label, "read")?;
+                assert_eq!(doc.fields["value"], expected);
+                assert_eq!(doc.roles("origin-attestation").count(), origin_count);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence() -> Result<()> {
+    let db = Archive::memory()?;
+    let subject = "Pit 14";
+    let scope = "Floor deposition";
+    let rec = |kind, fields, inputs| put(&db, kind, subject, scope, fields, inputs);
+    let assumption = |text| {
+        rec(
+            Kind::Claim,
+            json!({"predicate":"assumption","proposition":text}),
+            vec![],
+        )
+    };
+    let primary = assumption("The fill is primary.")?;
+    let disturbed = assumption("The fill is redeposited.")?;
+    let claim = rec(
+        Kind::Claim,
+        json!({"predicate":"sealed-before-floor"}),
+        vec![],
+    )?;
+    let profile = put(
+        &db,
+        Kind::Profile,
+        subject,
+        "reviewed-alternatives",
+        json!({"predicate":"sealed-before-floor","reviewer_role":"field-reviewer",
+            "criteria":{"seal":"A field observation establishes the sealing relationship."}}),
+        vec![alternative(primary, "pro"), alternative(disturbed, "pro")],
+    )?;
+    let key = |n| hex::encode(fixture_key(n).verifying_key().to_bytes());
+    let policy = put(
+        &db,
+        Kind::Policy,
+        subject,
+        "research-policy",
+        json!({"source_required_for":["sealed-before-floor"],"keys":{"field-reviewer":[key(12)],"assessor":[key(4)]}}),
+        vec![link("warrant-profile", profile)],
+    )?;
+    for (citations, grounded) in [
+        ([vec![], vec![]], false),
+        ([vec![primary], vec![disturbed]], false),
+        ([vec![disturbed], vec![primary]], false),
+        ([vec![disturbed], vec![primary]], true),
+        ([vec![], vec![]], true),
+    ] {
+        let drawing = if grounded {
+            Some(rec(
+                Kind::Occurrence,
+                json!({"entry":"The floor seals the pit.","locator":"section E"}),
+                vec![],
+            )?)
+        } else {
+            None
+        };
+        let mut inputs = vec![link("claim", claim), link("warrant-profile", profile)];
+        let mut reviews = vec![];
+        for (condition, sources) in [primary, disturbed].into_iter().zip(&citations) {
+            let mut edges = vec![
+                link("claim", claim),
+                link("warrant-profile", profile),
+                link("condition", condition),
+            ];
+            edges.extend(
+                sources
+                    .iter()
+                    .copied()
+                    .chain(drawing)
+                    .map(|id| link("source-input", id)),
+            );
+            let review = rec(
+                Kind::Assessment,
+                json!({"criterion":"seal","status":"pass",
+                "observation":"The floor is continuous.","reason":"The fill lies beneath the floor.",
+                "assumptions":[],"limits":"This trench only."}),
+                edges,
+            )?;
+            sign(&db, review, scope, "field-reviewer", 12)?;
+            inputs.push(link("review", review));
+            reviews.push(review);
+        }
+        let arg = rec(Kind::Argument, json!({"method":METHOD}), inputs)?;
+        let cut = db.snapshot("stratigraphic reviews", Default::default())?;
+        let q = query(claim, policy, &[arg])?;
+        let (receipt, r) = db.assess_and_deposit(cut.id()?, &q)?;
+        let expected = if grounded {
+            Standing::Supported
+        } else {
+            Standing::Unresolved
+        };
+        assert!(r.horizon_complete);
+        assert_eq!(r.result, Some(expected));
+        assert_eq!(r.branches.len(), 2);
+        assert!(r.branches.iter().all(|b| b["result"] == json!(expected)));
+        assert_eq!(
+            r.argument_evidence[0]
+                .sources
+                .iter()
+                .map(|c| c.source)
+                .collect::<std::collections::BTreeSet<_>>(),
+            drawing.into_iter().collect()
+        );
+
+        if !grounded && citations == [vec![disturbed], vec![primary]] {
+            // The previous evaluator recorded the sibling conditions as signed source witnesses.
+            let head = db.snapshot("recorded verdict", [cut.id()?].into())?;
+            let mut old = db.read(&head, receipt, "read")?;
+            let mut historical = json!(r);
+            for (review, source) in reviews.iter().zip([disturbed, primary]) {
+                old.inputs.push(Link {
+                    qualifier: source.to_string(),
+                    ..link("source-witness", *review)
+                });
+            }
+            for branch in historical["branches"].as_array_mut().unwrap() {
+                branch["result"] = json!("supported");
+            }
+            historical["argument_evidence"][0]["result"] = json!("supported");
+            historical["result"] = json!("supported");
+            old.fields.insert("original_transcript".into(), historical);
+            old.fields.insert("result".into(), json!("supported"));
+            let signed = db.document(&old, Id::blob(PUBLIC))?;
+            sign(&db, signed, scope, "assessor", 4)?;
+            let forwarded = rec(
+                Kind::Argument,
+                json!({"method":"delegated"}),
+                vec![link("claim", claim), link("receipt", signed)],
+            )?;
+            let later = db.snapshot("historical review shared", [head.id()?].into())?;
+            let mut peer = Archive::memory()?;
+            peer.import(&db.export(&later, "read")?)?;
+            assert!(!peer.replay_assessment(&later, signed)?.matches);
+            let received = assess(&peer, &later, &query(claim, policy, &[forwarded])?)?;
+            assert_eq!(received.result, Some(Standing::Unresolved));
+            assert!(
+                received
+                    .obligations
+                    .iter()
+                    .any(|s| s.contains("source witness"))
+            );
+        }
+        let mut peer = Archive::memory()?;
+        peer.import(&db.export(&cut, "read")?)?;
+        assert_eq!(peer.assess_and_deposit(cut.id()?, &q)?, (receipt, r));
+    }
+    Ok(())
+}

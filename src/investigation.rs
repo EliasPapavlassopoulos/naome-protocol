@@ -1,13 +1,13 @@
 use crate::{
     executor::{Dispatch, Request},
-    profile::{Document, Kind, PUBLIC, attest, link},
+    profile::{Document, Kind, PUBLIC, RESEARCH_POLICY, attest, link},
     store::{Archive, Snapshot},
-    wire::{Format, Id},
+    wire::Id,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::{cmp::Ordering, collections::BTreeSet};
 
 /// Each outcome row contains joint integer masses for its outcome and the possible worlds.
 /// All feasible decisions remain available after observation; losses share one unit.
@@ -28,8 +28,12 @@ pub struct ValueOfInformation {
 }
 impl ObservationModel {
     pub fn evaluate(&self) -> Result<ValueOfInformation> {
+        Ok(self.evaluate_with_marginal()?.0)
+    }
+
+    fn evaluate_with_marginal(&self) -> Result<(ValueOfInformation, Vec<i128>)> {
         ensure!(
-            !self.loss_unit.is_empty()
+            !self.loss_unit.trim().is_empty()
                 && self.acquisition_cost >= 0
                 && !self.losses.is_empty()
                 && !self.joint_masses.is_empty(),
@@ -42,6 +46,30 @@ impl ObservationModel {
                 && self.joint_masses.iter().all(|r| r.len() == worlds),
             "unaligned worlds"
         );
+        let raw = self.evaluate_masses(worlds, 1);
+        if raw.is_ok() {
+            return raw;
+        }
+        // Preserve the original integer scores when they fit. Equivalent weights
+        // may have a common factor large enough to overflow an intermediate loss.
+        let mut divisor = 0;
+        for &weight in self.joint_masses.iter().flatten() {
+            divisor = gcd(divisor, weight);
+            if divisor == 1 {
+                return raw;
+            }
+        }
+        if divisor == 0 {
+            return raw;
+        }
+        self.evaluate_masses(worlds, divisor)
+    }
+
+    fn evaluate_masses(
+        &self,
+        worlds: usize,
+        divisor: u64,
+    ) -> Result<(ValueOfInformation, Vec<i128>)> {
         let mut prior = vec![0i128; worlds];
         let min_loss = |mass: &[i128]| -> Result<i128> {
             self.losses
@@ -59,7 +87,10 @@ impl ObservationModel {
         };
         let mut posterior = 0i128;
         for row in &self.joint_masses {
-            let mass: Vec<_> = row.iter().copied().map(i128::from).collect();
+            let mass: Vec<_> = row
+                .iter()
+                .map(|&weight| i128::from(weight / divisor))
+                .collect();
             for (p, w) in prior.iter_mut().zip(&mass) {
                 *p = p.checked_add(*w).context("mass overflow")?;
             }
@@ -77,12 +108,37 @@ impl ObservationModel {
             .checked_sub(posterior)
             .and_then(|v| v.checked_sub(total.checked_mul(i128::from(self.acquisition_cost))?))
             .context("net benefit overflow")?;
-        Ok(ValueOfInformation {
+        let value = ValueOfInformation {
             prior_loss_numerator: before,
             posterior_loss_numerator: posterior,
             net_gain_numerator: net,
             denominator: total,
-        })
+        };
+        Ok((value, prior))
+    }
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// Compare nonnegative ratios with positive denominators without multiplying large masses.
+fn compare_ratios(mut left: (i128, i128), mut right: (i128, i128)) -> Ordering {
+    loop {
+        let whole = (left.0 / left.1).cmp(&(right.0 / right.1));
+        if whole != Ordering::Equal {
+            return whole;
+        }
+        let left_rem = left.0 % left.1;
+        let right_rem = right.0 % right.1;
+        if left_rem == 0 || right_rem == 0 {
+            return left_rem.cmp(&right_rem);
+        }
+        // Invert the fractional parts and swap sides to preserve the ordering.
+        (left, right) = ((right.1, right_rem), (left.1, left_rem));
     }
 }
 #[derive(Serialize)]
@@ -100,7 +156,6 @@ impl Archive {
         authority_keys: &BTreeSet<String>,
         witness: &ed25519_dalek::SigningKey,
         now: u64,
-        f: Format,
     ) -> Result<Execution> {
         ensure!(
             r.operation == "verify-payload",
@@ -131,7 +186,7 @@ impl Archive {
             let occurrence = witness.map(|x| x.parse()).transpose()?;
             let closure = match (state.as_str(), occurrence) {
                 ("observed", Some(id)) => {
-                    Some(self.close_payload_check(f, r, &decision, plan_id, id)?)
+                    Some(self.close_payload_check(r, &decision, plan_id, id)?)
                 }
                 _ => None,
             };
@@ -163,22 +218,15 @@ impl Archive {
         )?;
         let tx = self.db.unchecked_transaction()?;
         let public = Id::blob(PUBLIC);
-        let id = self.document(&report, f, public)?;
+        let id = self.document(&report, public)?;
         let signature = self.document(
-            &attest(
-                id,
-                &decision.scope,
-                "readback",
-                "research-policy-1",
-                witness,
-            )?,
-            f,
+            &attest(id, &decision.scope, "readback", RESEARCH_POLICY, witness)?,
             public,
         )?;
         let head = self.snapshot("local-executor", [s.id()?].into())?;
         let trusted = [hex::encode(witness.verifying_key().to_bytes())].into();
         self.reconcile_attempt(&head, &r.attempt, id, signature, &trusted)?;
-        let closure = self.close_payload_check(f, r, &decision, plan_id, id)?;
+        let closure = self.close_payload_check(r, &decision, plan_id, id)?;
         tx.commit()?;
         Ok(Execution {
             state: "observed".into(),
@@ -188,7 +236,6 @@ impl Archive {
     }
     fn close_payload_check(
         &self,
-        f: Format,
         r: &Request,
         decision: &Document,
         plan: Id,
@@ -220,7 +267,6 @@ impl Archive {
                     link("occurrence", id),
                 ],
             )?,
-            f,
             Id::blob(PUBLIC),
         )
     }
@@ -237,18 +283,18 @@ pub struct Selection {
 }
 impl Archive {
     /// Rank observational plans for one decision problem. Execution independently rechecks authority.
-    pub fn select(&self, s: &Snapshot, request: &Selection, f: Format) -> Result<Id> {
+    pub fn select(&self, s: &Snapshot, request: &Selection) -> Result<Id> {
         let question = self.read(s, request.question, "read")?;
         ensure!(
             question.kind == Kind::Question && !request.proposals.is_empty(),
             "need a question and proposed plans"
         );
         let losses: Vec<Vec<i64>> = question.field("losses")?;
+        let registered_unit = question.fields.get("loss_unit");
+        let registered_objective = question.fields.get("objective");
         let prior: Vec<u64> = question.field("prior_masses")?;
-        ensure!(
-            !prior.is_empty() && prior.iter().any(|n| *n > 0),
-            "no prior mass"
-        );
+        let prior_total: i128 = prior.iter().copied().map(i128::from).sum();
+        ensure!(prior_total > 0, "no prior mass");
         let mut best = None;
         let mut scores = vec![];
         let mut links = vec![link("question", request.question)];
@@ -265,6 +311,9 @@ impl Archive {
                 );
                 ensure!(
                     plan.field::<String>("objective")? == request.objective
+                        && registered_objective.is_none_or(
+                            |objective| objective.as_str() == Some(request.objective.as_str())
+                        )
                         && plan.field::<String>("action_type")? == "observation",
                     "incompatible objective or action"
                 );
@@ -280,34 +329,34 @@ impl Archive {
                     model.loss_unit == request.loss_unit,
                     "incommensurate acquisition cost"
                 );
+                // Earlier questions supplied their unit at selection time. A registered unit
+                // is part of the loss matrix and cannot be overridden by the request.
                 ensure!(
-                    model.losses == losses
-                        && model
-                            .joint_masses
-                            .iter()
-                            .all(|row| row.len() == prior.len()),
-                    "different decision problem"
+                    registered_unit.is_none_or(|unit| unit.as_str() == Some(&model.loss_unit)),
+                    "loss unit differs from the registered question"
                 );
-                for (i, &mass) in prior.iter().enumerate() {
-                    ensure!(
-                        model
-                            .joint_masses
-                            .iter()
-                            .try_fold(0u64, |sum, row| sum.checked_add(row[i]))
-                            == Some(mass),
-                        "observation does not preserve registered prior masses"
-                    );
-                }
-                model.evaluate()
+                ensure!(model.losses == losses, "different decision problem");
+                let (value, marginal) = model.evaluate_with_marginal()?;
+                ensure!(marginal.len() == prior.len(), "different decision problem");
+                ensure!(
+                    marginal.iter().zip(&prior).all(|(&actual, &registered)| {
+                        compare_ratios(
+                            (actual, value.denominator),
+                            (i128::from(registered), prior_total),
+                        ) == Ordering::Equal
+                    }),
+                    "observation does not preserve registered prior probabilities"
+                );
+                Ok(value)
             })();
             match evaluation {
                 Ok(v) => {
                     scores.push(json!({"gain_numerator":v.net_gain_numerator.to_string(),"denominator":v.denominator.to_string()}));
-                    if v.net_gain_numerator > 0 {
-                        // Every accepted model preserves the registered prior masses.
-                        if best.is_none_or(|(_, gain)| v.net_gain_numerator > gain) {
-                            best = Some((id, v.net_gain_numerator));
-                        }
+                    let gain = (v.net_gain_numerator, v.denominator);
+                    if gain.0 > 0
+                        && best.is_none_or(|(_, previous)| compare_ratios(gain, previous).is_gt())
+                    {
+                        best = Some((id, gain));
                     }
                 }
                 Err(e) => scores.push(json!({"open":e.to_string()})),
@@ -334,7 +383,6 @@ impl Archive {
                 }),
                 links,
             )?,
-            f,
             Id::blob(PUBLIC),
         )
     }

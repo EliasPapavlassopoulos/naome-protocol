@@ -1,18 +1,19 @@
 use crate::{
-    evaluation::{
-        FIXTURE_EVALUATOR_ID, Query, Receipt, Standing, V0_1_0_EVALUATOR_ID, assess,
-        assess_for_evaluator, deposit_receipt, deposit_receipt_for_evaluator,
-    },
+    evaluation::{Query, Receipt, Standing, Status, assess, deposit_receipt},
     learning::{Example, TrainingRequest},
-    profile::{Document, Kind, Link, PUBLIC, attest, link},
+    profile::{Document, Kind, Link, PUBLIC, RESEARCH_POLICY, attest, link},
     store::{Archive, Snapshot},
-    wire::{Format, Id},
+    wire::Id,
 };
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path};
+
+pub mod manuscript;
+mod proof;
+mod survey;
 
 const SUBJECT: &str = "bar-7";
 const SCOPE: &str = "transition-1";
@@ -21,7 +22,6 @@ pub fn fixture_key(n: u8) -> SigningKey {
 }
 pub fn put(
     store: &Archive,
-    f: Format,
     kind: Kind,
     subject: &str,
     scope: &str,
@@ -30,28 +30,31 @@ pub fn put(
 ) -> Result<Id> {
     store.document(
         &Document::new(kind, subject, scope, fields, links)?,
-        f,
         Id::blob(PUBLIC),
     )
 }
-fn bar(store: &Archive, f: Format, kind: Kind, fields: Value, links: Vec<Link>) -> Result<Id> {
-    put(store, f, kind, SUBJECT, SCOPE, fields, links)
+fn bar(store: &Archive, kind: Kind, fields: Value, links: Vec<Link>) -> Result<Id> {
+    put(store, kind, SUBJECT, SCOPE, fields, links)
 }
-pub fn sign(store: &Archive, f: Format, id: Id, scope: &str, role: &str, seed: u8) -> Result<Id> {
+pub fn sign(store: &Archive, id: Id, scope: &str, role: &str, seed: u8) -> Result<Id> {
     store.document(
-        &attest(id, scope, role, "research-policy-1", &fixture_key(seed))?,
-        f,
+        &attest(id, scope, role, RESEARCH_POLICY, &fixture_key(seed))?,
         Id::blob(PUBLIC),
     )
 }
-pub fn policy(store: &Archive, f: Format) -> Result<Id> {
+fn query(claim: Id, policy: Id, arguments: &[Id]) -> Result<Query> {
+    Ok(serde_json::from_value(
+        json!({"target": claim, "policy": policy, "arguments": arguments, "budget": 1000}),
+    )?)
+}
+
+pub fn policy(store: &Archive) -> Result<Id> {
     let pk = |n| hex::encode(fixture_key(n).verifying_key().to_bytes());
     put(
         store,
-        f,
         Kind::Policy,
         "synthetic-laboratories",
-        "research-policy-1",
+        RESEARCH_POLICY,
         json!({
             "acquisition_basis": "admitted-custody",
             "keys": {"calibration":[pk(1),pk(2)],"projection":[pk(3)],"assessor":[pk(4)],"horizon":[pk(5)],"release":[pk(6)],"data-origin":[pk(7)]},
@@ -76,27 +79,16 @@ pub struct Investigation {
     pub control: Id,
     pub control_label: Id,
 }
-pub fn seed(store: &Archive, f: Format) -> Result<Investigation> {
-    seed_measurements(store, f, false)
-}
-
-/// Recreate the published pre-measurement-profile calibration fixture.
-pub fn seed_legacy(store: &Archive, f: Format) -> Result<Investigation> {
-    seed_measurements(store, f, true)
-}
-
-fn seed_measurements(store: &Archive, f: Format, legacy: bool) -> Result<Investigation> {
-    let policy = policy(store, f)?;
+pub fn seed(store: &Archive) -> Result<Investigation> {
+    let policy = policy(store)?;
     let question = bar(
         store,
-        f,
         Kind::Question,
         json!({"purpose":"test axial displacement","target":"change between fixed measurement windows"}),
         vec![],
     )?;
     let plan = bar(
         store,
-        f,
         Kind::Plan,
         json!({
             "threshold": 200,
@@ -113,22 +105,19 @@ fn seed_measurements(store: &Archive, f: Format, legacy: bool) -> Result<Investi
     let feature_cutoff = store.deposit_manifest(&features)?;
     let release = bar(
         store,
-        f,
         Kind::Occurrence,
         json!({"sealed":1,"released":2,"concealed":true,"source":"synthetic controlled release"}),
         vec![link("plan", plan), link("feature-cutoff", feature_cutoff)],
     )?;
-    sign(store, f, release, SCOPE, "release", 6)?;
+    sign(store, release, SCOPE, "release", 6)?;
     let calibration = bar(
         store,
-        f,
         Kind::Calibration,
         json!({"bias":0,"mode":"axial","interval":[1,8]}),
         vec![],
     )?;
     let guarantee = bar(
         store,
-        f,
         Kind::Guarantee,
         json!({"type":"simultaneous-absolute","radius":30,"unit":"um"}),
         vec![link("calibration", calibration)],
@@ -142,11 +131,7 @@ fn seed_measurements(store: &Archive, f: Format, legacy: bool) -> Result<Investi
             vec![link("calibration", calibration)],
         )?;
         let access = Id::blob(PUBLIC);
-        if legacy {
-            store.record(&document.encode_legacy(access)?, f)
-        } else {
-            store.document(&document, f, access)
-        }
+        store.document(&document, access)
     };
     let a = read("A", 10000, 10260, 1, SCOPE)?;
     let b = read("B", 13000, 13250, 1, SCOPE)?;
@@ -154,7 +139,6 @@ fn seed_measurements(store: &Archive, f: Format, legacy: bool) -> Result<Investi
     let control = read("Z", 800, 810, 3, control_scope)?;
     let control_claim = put(
         store,
-        f,
         Kind::Claim,
         SUBJECT,
         control_scope,
@@ -163,17 +147,15 @@ fn seed_measurements(store: &Archive, f: Format, legacy: bool) -> Result<Investi
     )?;
     let control_arg = put(
         store,
-        f,
         Kind::Argument,
         SUBJECT,
         control_scope,
         json!({"method":"recorded-difference","origin":"synthetic"}),
         vec![link("claim", control_claim), link("reading", control)],
     )?;
-    sign(store, f, control_arg, control_scope, "data-origin", 7)?;
+    sign(store, control_arg, control_scope, "data-origin", 7)?;
     let stability = bar(
         store,
-        f,
         Kind::Occurrence,
         json!({"stable":true,"trace":"synthetic station readback"}),
         vec![],
@@ -182,14 +164,12 @@ fn seed_measurements(store: &Archive, f: Format, legacy: bool) -> Result<Investi
     for predicate in ["score-above", "score-within", "above", "within"] {
         let claim = bar(
             store,
-            f,
             Kind::Claim,
             json!({"predicate":predicate,"threshold":200,"band":[210,300]}),
             vec![],
         )?;
         let argument = bar(
             store,
-            f,
             Kind::Argument,
             json!({"method":"simultaneous-bounds","event":1,"mode":"axial","origin":"synthetic"}),
             vec![
@@ -203,14 +183,13 @@ fn seed_measurements(store: &Archive, f: Format, legacy: bool) -> Result<Investi
                 link("stability", stability),
             ],
         )?;
-        sign(store, f, argument, SCOPE, "data-origin", 7)?;
+        sign(store, argument, SCOPE, "data-origin", 7)?;
         queries.push(Query {
             target: claim,
             arguments: vec![argument],
             policy,
             budget: 10000,
             byte_limit: 64 * 1024 * 1024,
-            mappings: vec![],
             previous_receipts: vec![],
             required_notices: vec![],
             current_at: None,
@@ -218,21 +197,15 @@ fn seed_measurements(store: &Archive, f: Format, legacy: bool) -> Result<Investi
     }
     let s = store.snapshot("East", [feature_cutoff].into())?;
     let s0 = s.id()?;
-    // The published legacy archive includes signatures over the original evaluator's receipts.
-    let evaluator = if legacy {
-        V0_1_0_EVALUATOR_ID
-    } else {
-        FIXTURE_EVALUATOR_ID
-    };
     let mut receipts = vec![];
     let mut labels = vec![];
     for q in &queries {
-        let receipt = assess_for_evaluator(store, &s, q, FIXTURE_EVALUATOR_ID)?;
-        let id = deposit_receipt_for_evaluator(store, &s, q, &receipt, f, evaluator, None)?;
-        sign(store, f, id, SCOPE, "assessor", 4)?;
+        let receipt = assess(store, &s, q)?;
+        let id = deposit_receipt(store, &s, q, &receipt)?;
+        sign(store, id, SCOPE, "assessor", 4)?;
         receipts.push(id);
         let receipt_head = store.snapshot("East receipts", [s0].into())?;
-        labels.push(store.label(&receipt_head, id, "synthetic", None, None, f)?);
+        labels.push(store.label(&receipt_head, id, "synthetic", None, None)?);
         if labels.len() == 1 {
             store.label(
                 &receipt_head,
@@ -240,7 +213,6 @@ fn seed_measurements(store: &Archive, f: Format, legacy: bool) -> Result<Investi
                 "synthetic",
                 Some("arithmetic replay"),
                 None,
-                f,
             )?;
         }
     }
@@ -249,43 +221,38 @@ fn seed_measurements(store: &Archive, f: Format, legacy: bool) -> Result<Investi
         arguments: vec![control_arg],
         ..queries[0].clone()
     };
-    let result = assess_for_evaluator(store, &s, &control_query, FIXTURE_EVALUATOR_ID)?;
+    let result = assess(store, &s, &control_query)?;
     ensure!(
         result.result == Some(Standing::Supported),
         "control readback mismatch"
     );
-    let id = deposit_receipt_for_evaluator(store, &s, &control_query, &result, f, evaluator, None)?;
+    let id = deposit_receipt(store, &s, &control_query, &result)?;
     let control_label = store.label(
         &store.snapshot("control readback", [s0].into())?,
         id,
         "synthetic",
         None,
         None,
-        f,
     )?;
     let labeled = store.snapshot("East", [s0].into())?;
-    let extraction = store.training_manifest(
-        &TrainingRequest {
-            feature_cutoff,
-            forecast_plan: Some(plan),
-            mappings: vec![],
-            label_head: labeled.id()?,
-            policy,
-            standing: Default::default(),
-            project: None,
-            examples: labels
-                .iter()
-                .map(|id| Example {
-                    label: *id,
-                    features: vec![plan],
-                    partition: "train".into(),
-                })
-                .collect(),
-            independent_roles: ["calibration".into()].into(),
-            binary: true,
-        },
-        f,
-    )?;
+    let extraction = store.training_manifest(&TrainingRequest {
+        feature_cutoff,
+        forecast_plan: Some(plan),
+        label_head: labeled.id()?,
+        policy,
+        standing: Default::default(),
+        project: None,
+        examples: labels
+            .iter()
+            .map(|id| Example {
+                label: *id,
+                features: vec![plan],
+                partition: "train".into(),
+            })
+            .collect(),
+        independent_roles: ["calibration".into()].into(),
+        binary: true,
+    })?;
     ensure!(
         extraction.included.len() == 4,
         "fixture training labels withheld: {:?}",
@@ -308,7 +275,6 @@ fn seed_measurements(store: &Archive, f: Format, legacy: bool) -> Result<Investi
     )?;
     let model = bar(
         store,
-        f,
         Kind::Model,
         json!({"name":"synthetic label-frequency model","estimator":"Laplace-smoothed positive fraction","encoding":"integer numerator and denominator"}),
         vec![link("training", training), link("weights", weights)],
@@ -329,11 +295,10 @@ fn seed_measurements(store: &Archive, f: Format, legacy: bool) -> Result<Investi
         control_label,
     })
 }
-pub fn notice(store: &Archive, f: Format, calibration: Id, bias: i64, issuer: u8) -> Result<Id> {
+pub fn notice(store: &Archive, calibration: Id, bias: i64, issuer: u8) -> Result<Id> {
     let lab = format!("lab-{issuer}");
     let report = put(
         store,
-        f,
         Kind::Occurrence,
         &lab,
         SCOPE,
@@ -342,14 +307,13 @@ pub fn notice(store: &Archive, f: Format, calibration: Id, bias: i64, issuer: u8
     )?;
     let id = put(
         store,
-        f,
         Kind::Notice,
         &lab,
         SCOPE,
         json!({"bias":bias,"mode":"axial","interval":[1,1],"reason":"shared differential calibration bias"}),
         vec![link("calibration", calibration), link("evidence", report)],
     )?;
-    sign(store, f, id, SCOPE, "calibration", issuer)?;
+    sign(store, id, SCOPE, "calibration", issuer)?;
     Ok(id)
 }
 pub fn trial(directory: &Path) -> Result<Value> {
@@ -366,22 +330,16 @@ pub fn trial(directory: &Path) -> Result<Value> {
     let mut a = Archive::open(a_path)?;
     let mut b = Archive::open(b_path)?;
     let mut p = Archive::open(p_path)?;
-    let i = seed(&a, Format::A)?;
+    let i = seed(&a)?;
     let s0 = a.head(i.s0)?;
     let published = a.head(i.published)?;
     b.import(&a.export(&published, "read")?)?;
-    let migration = b.migrate(&published, Format::B, "fixture-custodian")?;
-    let pairs = &migration.pairs;
     let native_queries: Vec<_> = i
         .queries
         .iter()
         .zip(&i.receipts)
         .map(|(q, prior)| Query {
             previous_receipts: vec![*prior],
-            target: pairs[&q.target],
-            arguments: q.arguments.iter().map(|id| pairs[id]).collect(),
-            policy: pairs[&q.policy],
-            mappings: vec![migration.mapping],
             ..q.clone()
         })
         .collect();
@@ -418,7 +376,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
         }
         Ok(results)
     };
-    let full0 = b.head(migration.exchange_head)?;
+    let full0 = b.head(i.published)?;
     run(
         &b,
         &full0,
@@ -427,7 +385,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
         &[[220, 290]],
         &["pass"],
     )?;
-    let n = notice(&a, Format::A, i.calibration, 80, 1)?;
+    let n = notice(&a, i.calibration, 80, 1)?;
     let west = a.snapshot("West", [published.id()?].into())?;
     b.import(&a.export(&west, "read")?)?;
     let s1 = b.snapshot("reconciled-S1", [west.id()?, full0.id()?].into())?;
@@ -441,34 +399,17 @@ pub fn trial(directory: &Path) -> Result<Value> {
     )?;
     let mut new_receipts = vec![];
     for (q, r) in native_queries.iter().zip(&changed) {
-        new_receipts.push(deposit_receipt(&b, &s1, q, r, Format::B)?);
+        new_receipts.push(deposit_receipt(&b, &s1, q, r)?);
     }
     let scored = b.snapshot("West labels", [s1.id()?].into())?;
     for &id in &new_receipts {
-        b.label(&scored, id, "synthetic", None, None, Format::B)?;
+        b.label(&scored, id, "synthetic", None, None)?;
     }
-    let without = Query {
-        mappings: vec![],
-        previous_receipts: vec![],
-        required_notices: vec![n],
-        ..native_queries[2].clone()
-    };
-    ensure!(
-        assess(&b, &s1, &without)?.result == Some(Standing::Unresolved),
-        "missing mapping was accepted"
-    );
-    let m = notice(&b, Format::B, pairs[&i.calibration], 10, 2)?;
+    let m = notice(&b, i.calibration, 10, 2)?;
     let s2 = b.snapshot("reconciled-S2", [s1.id()?].into())?;
     a.import(&b.export(&s2, "read")?)?;
-    let original_queries: Vec<_> = i
-        .queries
-        .iter()
-        .map(|q| Query {
-            mappings: vec![migration.mapping],
-            ..q.clone()
-        })
-        .collect();
-    for (archive, queries) in [(&a, &original_queries), (&b, &native_queries)] {
+    let original_queries = &i.queries;
+    for (archive, queries) in [(&a, original_queries), (&b, &native_queries)] {
         let conflicts = run(
             archive,
             &s2,
@@ -478,23 +419,17 @@ pub fn trial(directory: &Path) -> Result<Value> {
             &["fail", "pass"],
         )?;
         for (q, r) in queries.iter().zip(&conflicts) {
-            let receipt = deposit_receipt(
-                archive,
-                &s2,
-                q,
-                r,
-                q.target.format().context("invalid claim")?,
-            )?;
+            let receipt = deposit_receipt(archive, &s2, q, r)?;
             let head = archive.snapshot("conflict receipts", [s2.id()?].into())?;
-            let f = q.target.format().context("expected claim")?;
-            archive.label(&head, receipt, "synthetic", None, None, f)?;
+
+            archive.label(&head, receipt, "synthetic", None, None)?;
             for branch in &r.branches {
                 let condition: Id = serde_json::from_value(branch["notice"].clone())?;
-                archive.label(&head, receipt, "synthetic", None, Some(condition), f)?;
+                archive.label(&head, receipt, "synthetic", None, Some(condition))?;
             }
         }
     }
-    let impact = a.impact(&s2, n, &[migration.mapping], 10000)?;
+    let impact = a.impact(&s2, n, 10000)?;
     for id in i.labels.iter().chain([&i.training, &i.model]) {
         ensure!(
             impact.by_kind.values().any(|ids| ids.contains(id)),
@@ -516,7 +451,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
         &[[220, 290]],
         &["pass"],
     )?;
-    let disclosure = b.project_hull(&s2, new_receipts[0], &fixture_key(3), Format::B)?;
+    let disclosure = b.project_hull(&s2, new_receipts[0], &fixture_key(3))?;
     p.import(&disclosure.packet)?;
     let restricted = disclosure.packet.snapshot;
     let qs = disclosure.queries;
@@ -528,35 +463,29 @@ pub fn trial(directory: &Path) -> Result<Value> {
         &[[140, 210]],
         &["fail"],
     )?;
-    let reverse = p.migrate(&restricted, Format::A, "projection-custodian")?;
-    let roundtrip = p.head(reverse.native_head)?;
-    let rq: Vec<_> = qs
-        .iter()
-        .map(|q| Query {
-            target: reverse.pairs[&q.target],
-            arguments: q.arguments.iter().map(|id| reverse.pairs[id]).collect(),
-            policy: reverse.pairs[&q.policy],
-            mappings: vec![reverse.mapping],
-            ..q.clone()
-        })
-        .collect();
-    run(
-        &p,
-        &p.head(reverse.exchange_head)?,
-        &rq,
-        Standing::Unresolved,
-        &[[140, 210]],
-        &["fail"],
-    )?;
-    let mut cases = crate::conformance::Cases::new();
-    let mut answers = crate::conformance::Answers::new();
-    for (name, archive, view, qs, want) in [
+    use crate::conformance::{
+        Cases, MEASUREMENT_CASES, RequiredCheck, SuiteKey, add_adjudicated_packet,
+        save_family_cases,
+    };
+    let mut measurement = Cases::new();
+    let mut key = SuiteKey::default();
+    // These expectations come from the two recorded intervals and the specified bias.
+    let measured_branch = |bias: i64, notice: Option<Id>, score: &str, physical: &str| {
+        json!({"bias":bias,"notice":notice,"mode":"axial","event":1,
+            "intervals":[[230-bias,290-bias],[220-bias,280-bias]],
+            "hull":[220-bias,290-bias],"joint":[230-bias,280-bias],
+            "score":score,"physical":physical})
+    };
+    let original_branch = measured_branch(0, None, "pass", "supported");
+    let corrected_branch = measured_branch(80, Some(n), "fail", "refuted");
+    for (name, archive, view, qs, want, branches) in [
         (
             "source",
             &a,
             &s0,
             i.queries.as_slice(),
             ["pass", "pass", "supported", "supported"],
+            vec![original_branch.clone()],
         ),
         (
             "native",
@@ -564,6 +493,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
             &full0,
             native_queries.as_slice(),
             ["pass", "pass", "supported", "supported"],
+            vec![original_branch.clone()],
         ),
         (
             "corrected",
@@ -571,6 +501,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
             &s1,
             native_queries.as_slice(),
             ["fail", "fail", "refuted", "refuted"],
+            vec![corrected_branch.clone()],
         ),
         (
             "rivals",
@@ -578,6 +509,10 @@ pub fn trial(directory: &Path) -> Result<Value> {
             &s2,
             original_queries.as_slice(),
             ["fail+pass", "fail+pass", "contested", "contested"],
+            vec![
+                corrected_branch,
+                measured_branch(10, Some(m), "pass", "supported"),
+            ],
         ),
         (
             "restricted",
@@ -585,37 +520,69 @@ pub fn trial(directory: &Path) -> Result<Value> {
             &restricted,
             qs.as_slice(),
             ["fail", "fail", "unresolved", "unresolved"],
-        ),
-        (
-            "returned",
-            &p,
-            &p.head(reverse.exchange_head)?,
-            rq.as_slice(),
-            ["fail", "fail", "unresolved", "unresolved"],
+            vec![json!({"mode":"axial","event":1,"hull":[140,210],"score":"fail"})],
         ),
     ] {
-        crate::conformance::add_cases(
+        let mut entries = Vec::new();
+        for ((suffix, q), outcome) in MEASUREMENT_CASES.into_iter().zip(qs).zip(want) {
+            let argument = q.arguments[0];
+            let inputs = archive.read(view, argument, "read")?;
+            let check = if name == "restricted" {
+                let projection = vec![inputs.one("projection")?];
+                if outcome == "unresolved" {
+                    RequiredCheck::new(argument, "physical warrant", Status::Unknown, projection)
+                } else {
+                    RequiredCheck::new(argument, "certified hull score", Status::Fail, projection)
+                }
+            } else {
+                RequiredCheck::new(
+                    argument,
+                    "arithmetic replay",
+                    Status::Pass,
+                    inputs.roles("reading").collect(),
+                )
+            };
+            entries.push((
+                suffix,
+                q,
+                outcome,
+                vec![check.with_branches(branches.clone())],
+            ));
+        }
+        add_adjudicated_packet(
             &case_dir,
             name,
             archive,
             view,
-            qs,
-            want,
-            (&mut cases, &mut answers),
+            entries,
+            (&mut measurement, &mut key),
         )?;
     }
-    crate::conformance::save_json(&case_dir.join("cases.json"), &cases)?;
-    crate::conformance::save_json(&case_dir.join("answers.json"), &answers)?;
+    let mut manuscript = Cases::new();
+    let mut proof = Cases::new();
+    let mut survey = Cases::new();
+    manuscript::add_to_suite(&case_dir, &mut manuscript, &mut key)?;
+    proof::add_to_suite(&case_dir, &mut proof, &mut key)?;
+    survey::add_to_suite(&case_dir, &mut survey, &mut key)?;
+    save_family_cases(
+        &case_dir.join("cases.json"),
+        [
+            ("metrology", measurement),
+            ("textual-scholarship", manuscript),
+            ("mathematics", proof),
+            ("survey-research", survey),
+        ],
+    )?;
+    crate::conformance::save_json(&case_dir.join("answers.json"), &key.answers)?;
+    crate::conformance::save_json(&case_dir.join("evidence.json"), &key.evidence)?;
     Ok(json!({
         "fixture": i,
         "native_queries": native_queries,
-        "mapping": migration.mapping,
         "N": n,
         "M": m,
         "S1": s1.id()?,
         "S2": s2.id()?,
         "corrected_receipts": new_receipts,
-        "projection_return": roundtrip.id()?,
-        "verified": ["S0","S1","S2","historic replay","correction impact","missing mapping","isolated projection","reverse projection"],
+        "verified": ["S0","S1","S2","historic replay","correction impact","isolated projection"],
     }))
 }

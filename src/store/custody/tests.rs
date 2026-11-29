@@ -1,6 +1,6 @@
 use super::*;
 use crate::profile::{Kind, Link};
-use crate::wire::Format;
+
 use serde_json::json;
 
 fn public() -> Id {
@@ -25,11 +25,10 @@ fn specimen(n: u64, kind: Kind, input: Option<(Id, &str)>) -> Item {
     .unwrap()
     .encode(public())
     .unwrap();
-    let f = Format::A;
-    let bytes = record.encode(f);
+    let bytes = record.encode();
     Item {
         member: Member {
-            id: Id::record(f, &bytes),
+            id: Id::record(&bytes),
             access: public(),
             position: None,
             absent: false,
@@ -247,10 +246,10 @@ fn history_sample(archive: &Archive, commits: usize) -> Result<serde_json::Value
         }
     }
     if commits == 512 {
-        // Independently reproduced with the preceding writer at 64b0435.
+        // Reproduced with the writer at 74e984d2 using the current measurement profile bytes.
         assert_eq!(
             parent.unwrap().to_string(),
-            "1:1:82a08723ed490826c109bb94c4ccfe8dd0c9f0f90420bc8f7bee0512a9487e5d"
+            "1:1:4abc74a5e7018576d11a12072794a0d5dcbcec747958888b029267a97e4ab765"
         );
         assert_eq!(io.backing_reads, io.reads);
     }
@@ -739,37 +738,6 @@ fn confirmed_grant_checks_only_later_withdrawals_and_competing_cursors_recover()
     a.withdraw(member)?;
     assert!(b.custody_pull(&a, second, 1).is_err());
     assert!(a.custody_share(second, true).is_err());
-    Ok(())
-}
-
-#[test]
-fn reads_historical_spliced_pages_by_their_original_hash() -> Result<()> {
-    use super::tree::Page;
-    let a = store()?;
-    let old = Id::blob(b"old leaf");
-    let new = Id::blob(b"new leaf");
-    let page = |key: Id| Page::Leaf(vec![(key.to_string(), key)]);
-    let original = serde_json::to_vec(&page(old))?;
-    let changed = serde_json::to_vec(&page(new))?;
-    let base = Id::blob(&original);
-    let head = Id::blob(&changed);
-    // A prior writer represented a replacement as prefix + literal + suffix.
-    let prefix = 8;
-    let suffix = 4;
-    let mut splice = vec![2];
-    splice.extend_from_slice(&base.blob_digest().unwrap());
-    splice.extend_from_slice(&(prefix as u16).to_be_bytes());
-    splice.extend_from_slice(&(suffix as u16).to_be_bytes());
-    splice.extend_from_slice(&changed[prefix..changed.len() - suffix]);
-    for (id, data) in [(base, original), (head, splice)] {
-        a.db.execute(
-            "INSERT INTO custody_pages VALUES(?,?)",
-            params![id.to_string(), data],
-        )?;
-    }
-    let mut tree = Tree::new(&a.db);
-    assert_eq!(tree.read(head)?, page(new));
-    assert_eq!(tree.io.backing_reads, 2);
     Ok(())
 }
 

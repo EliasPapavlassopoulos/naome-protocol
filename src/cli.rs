@@ -9,7 +9,7 @@ use crate::{
     evaluation, executor, fixture, kit, learning,
     profile::{self, Document, Kind, PUBLIC},
     store::{Archive, Bundle},
-    wire::{Format, Id, MAX_BYTES, Record},
+    wire::{Id, MAX_BYTES, Record},
 };
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
@@ -44,23 +44,22 @@ impl<T: clap::FromArgMatches> clap::FromArgMatches for DeferredArgs<T> {
 pub enum ArchiveCommand {
     /// Append, replicate and review bounded archive changes.
     Custody(custody::Arguments),
-    /// Show supported formats, evaluators and independently pinned kit digests.
+    /// Show the canonical record format, evaluator and bootstrap kit digest.
     Capabilities,
-    /// Maintenance: copy and upgrade an archive. Ordinary writable opens upgrade in place.
-    MigrateArchive {
-        source: PathBuf,
-        destination: PathBuf,
-    },
-    /// Maintenance: look up the current identifier of a historical archive head.
-    MigratedHead { head: Id },
     /// Run all cases in an externally pinned bootstrap package.
     Kit { file: PathBuf, sha256: String },
     /// Run the full synthetic two-archive trial in a fresh directory.
     Trial { directory: PathBuf },
     /// Run public conformance queries in a clean archive per exchange file.
-    Suite { directory: PathBuf },
+    Suite {
+        directory: PathBuf,
+        /// Emit the legacy map of verdicts for grading against an answers.json file.
+        #[arg(long)]
+        verdicts_only: bool,
+    },
     /// Compare an external submission with the adjudicated answer key.
     Grade {
+        /// Suite directory for checks and scientific branch values, or answers.json for verdicts only.
         answer_key: PathBuf,
         submission: PathBuf,
     },
@@ -93,17 +92,24 @@ pub enum ArchiveCommand {
         public_key: String,
         witness_key: PathBuf,
     },
-    /// Deposit exact payload bytes.
+    /// Deposit exact payload bytes. Print their ID on success or report a prior withdrawal.
     Blob {
         file: PathBuf,
+        /// Return the ID and local availability as JSON, including for a withdrawn blob.
+        #[arg(long)]
+        status: bool,
         #[arg(long)]
         access: Option<Id>,
     },
     /// Deposit an opaque canonical wire record.
     Wire { file: PathBuf },
-    /// Deposit a research-profile JSON document.
+    /// Deposit a research document from JSON with unique object keys.
     Put {
         file: PathBuf,
+        /// Set the envelope profile ID (see capabilities). An unpinned matching occurrence uses
+        /// the paired measurement profile. Other unpinned documents use the research profile.
+        #[arg(long)]
+        profile: Option<Id>,
         #[arg(long)]
         access: Option<Id>,
     },
@@ -127,7 +133,7 @@ pub enum ArchiveCommand {
         #[arg(long, default_value = "read")]
         purpose: String,
     },
-    /// Inspect a question and the evidence, claims and assessments linked to it.
+    /// Inspect a question and its linked plans, selections, evidence, claims and assessments.
     Question(DeferredArgs<research::QuestionArguments>),
     /// Write verified, permitted bytes. The output path must be new.
     Resolve {
@@ -169,12 +175,8 @@ pub enum ArchiveCommand {
     Explain {
         head: Id,
         id: Id,
-        /// Return a resumable record range. To combine pages, collect dependencies.visited
-        /// across the scan and select each notice whose notice_targets intersect that set.
+        /// Resume the record scan at the same snapshot.
         #[arg(long)]
-        compact: bool,
-        /// Resume the compact record scan at the same snapshot.
-        #[arg(long, requires = "compact")]
         after: Option<Id>,
         #[arg(long, default_value_t = 1000)]
         budget: usize,
@@ -185,9 +187,16 @@ pub enum ArchiveCommand {
     },
     /// Save an assessment receipt with checked query limits.
     ///
-    /// The query accepts a step budget up to 100,000 and a notice-scan byte limit up to 64 MiB.
+    /// The query accepts a step budget up to 100,000 and a combined scan, origin lookup and source-permission byte limit up to 64 MiB.
     /// The evaluator applies that step budget to notice discovery and to each argument separately.
-    Assess { head: Id, query: PathBuf },
+    Assess {
+        head: Id,
+        query: PathBuf,
+        /// Include readable arguments, citing records and review details, keyed by ID.
+        /// Source payloads can be retrieved separately with resolve.
+        #[arg(long)]
+        explain_warrants: bool,
+    },
     /// Re-run the recorded evaluator and compare the result with the saved receipt.
     Replay(DeferredArgs<research::ReplayArguments>),
     /// Re-evaluate a saved query at the given snapshot and save a linked successor receipt.
@@ -205,9 +214,6 @@ pub enum ArchiveCommand {
         /// Send the next read-only range with witnesses shared across acknowledged pages.
         #[arg(long, conflicts_with = "stream")]
         paged: bool,
-        /// Write a page for v0.1.8 recipients, without custody access witnesses.
-        #[arg(long, requires = "paged")]
-        legacy_page: bool,
         /// Write the inventory once, followed by an ordered stream of packets.
         #[arg(long, conflicts_with_all = ["after", "limit"])]
         stream: bool,
@@ -217,16 +223,13 @@ pub enum ArchiveCommand {
     },
     /// Import an exchange file into the archive.
     #[command(
-        long_about = "Import an exchange file into the archive.\n\nVerified paged imports require an independently obtained --expected-head. JSON bundles, --stream and --legacy-page rely on the sender for blob access policies."
+        long_about = "Import an exchange file into the archive.\n\nVerified paged imports require an independently obtained --expected-head. JSON bundles and --stream rely on the sender for blob access policies."
     )]
     Import {
         file: PathBuf,
         /// Verify and stage the next range, then publish the inventory after the final range.
         #[arg(long, conflicts_with_all = ["stream", "member_head"])]
         paged: bool,
-        /// Accept a v0.1.8 page without custody access witnesses from a trusted sender.
-        #[arg(long, requires = "paged")]
-        legacy_page: bool,
         /// Independently obtained snapshot ID. Required for verified paged imports.
         #[arg(long, requires = "paged")]
         expected_head: Option<Id>,
@@ -251,11 +254,10 @@ pub enum ArchiveCommand {
         receipt: Id,
         key: PathBuf,
         output: PathBuf,
+        /// Access descriptor signed into the disclosure. Defaults to read only.
+        #[arg(long)]
+        access: Option<Id>,
     },
-    /// Produce an auditable native-format mapping and exchange inventory.
-    Migrate { head: Id, issuer: String },
-    /// Check endpoints and dependency rewrites of a native-format mapping.
-    Mapping { head: Id, id: Id },
     /// Trace a correction through labels, manifests and descendants.
     Impact {
         head: Id,
@@ -263,8 +265,6 @@ pub enum ArchiveCommand {
         /// Report the unscanned range separately from unresolved dependency IDs.
         #[arg(long)]
         compact: bool,
-        #[arg(long)]
-        mapping: Vec<Id>,
         /// Check cross-archive identity or input correction authority under a recipient policy.
         #[arg(long)]
         policy: Option<Id>,
@@ -285,6 +285,7 @@ pub enum ArchiveCommand {
         origin: String,
         #[arg(long)]
         check: Option<String>,
+        /// Evaluate the claim or select its score under this assumption or calibration notice.
         #[arg(long)]
         condition: Option<Id>,
     },
@@ -294,7 +295,7 @@ pub enum ArchiveCommand {
     Keygen { output: PathBuf },
     /// Attest to the exact original record under a role and scope.
     #[command(
-        long_about = "Attest to the exact original record under a role and scope. Use role notice-search-exclusion and scope notice-coverage-1 to certify that a readable record is outside direct notice discovery."
+        long_about = "Attest to the exact original record under a role and scope. Use role notice-search-exclusion and scope notice-coverage to certify that a readable record is outside direct notice discovery."
     )]
     Sign {
         head: Id,
@@ -386,33 +387,29 @@ fn output_json(path: &Path, data: &impl Serialize) -> Result<()> {
         Ok(writer.flush()?)
     })
 }
-pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
+pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
     let public = Id::blob(PUBLIC);
     let open = || Archive::open(&db_path);
     let reader = || Archive::open_for_read(&db_path);
     match command {
         ArchiveCommand::Custody(args) => custody::run(&db_path, args.0),
-        ArchiveCommand::MigrateArchive {
-            source,
-            destination,
-        } => print(json!({"converted":Archive::migrate_archive_file(&source,&destination)?})),
-        ArchiveCommand::MigratedHead { head } => print(reader()?.active_manifest_id(head)?),
         ArchiveCommand::Capabilities => print(json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["carrier","archive-custody","profile-reader","evaluator","local-executor-reservations"],
-            "kits": {"A":kit::pin(Format::A),"B":kit::pin(Format::B)},
+            "capabilities": ["carrier","archive-custody","profile-reader","evaluator","local-executor-reservations","custody-stream-tail-extension",crate::adoption::PAIRED_COUNT],
+            "kits": {"A":kit::pin()},
             "profile": Id::blob(profile::PROFILE),
             "measurement_profile": Id::blob(profile::MEASUREMENT_PROFILE),
+            "selector_profiles": {
+                "table-rows": Id::blob(profile::TABLE_ROWS),
+                "instrument-time": Id::blob(profile::INSTRUMENT_TIME),
+            },
             "public": public,
             "receipt_evaluator": evaluation::EVALUATOR_ID,
-            "calibration_identity_evaluator": evaluation::EVALUATOR_ID,
-            "input_correction_evaluator": evaluation::EVALUATOR_ID,
             "notice_coverage": {
-                "role": evaluation::notice_coverage::Exclusion::Record.role(),
+                "role": evaluation::notice_coverage::ROLE,
                 "scope": evaluation::notice_coverage::SCOPE,
             },
-            "replay_evaluators": evaluation::replay_evaluator_ids().collect::<Vec<_>>(),
-            "evaluators": ["simultaneous-bounds","certified-hull","signed-tests","typed-outcome","delegated","recorded-difference","least-zero","domain-inclusion","source-independence","sample-description","survey-identification","unit-grid-map"],
+            "argument_methods": evaluation::argument_methods().collect::<Vec<_>>(),
         })),
         ArchiveCommand::Kit { file, sha256 } => {
             let cases = kit::test(&load(&file, MAX_BYTES)?, &sha256)?;
@@ -420,17 +417,56 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
             ensure!(cases.iter().all(|c| c.matches), "vector mismatch");
             Ok(())
         }
-        ArchiveCommand::Suite { directory } => print(crate::conformance::run(
-            &directory,
-            &input(&directory.join("cases.json"))?,
-        )?),
+        ArchiveCommand::Suite {
+            directory,
+            verdicts_only,
+        } => {
+            let cases = input(&directory.join("cases.json"))?;
+            if verdicts_only {
+                print(crate::conformance::run(&directory, &cases)?)
+            } else {
+                print(crate::conformance::run_receipts(&directory, &cases)?)
+            }
+        }
         ArchiveCommand::Grade {
             answer_key,
             submission,
         } => {
-            let g = crate::conformance::grade(&input(&answer_key)?, &input(&submission)?)?;
-            print(&g)?;
-            ensure!(g.correct == g.total, "conformance disagreement");
+            use crate::conformance::{Submission, family_scores, grade, grade_evidence};
+            let submitted: Submission = input(&submission)?;
+            let verdicts = submitted.verdicts()?;
+            let report = if answer_key.is_dir() {
+                let Submission::Receipts(receipts) = submitted else {
+                    anyhow::bail!(
+                        "suite grading requires receipts; use answers.json for verdicts only"
+                    );
+                };
+                let key = input(&answer_key.join("answers.json"))?;
+                let mut grade = grade(&key, &verdicts)?;
+                let cases = input(&answer_key.join("cases.json"))?;
+                grade_evidence(
+                    &cases,
+                    &input(&answer_key.join("evidence.json")).context(
+                        "receipt grading requires an evidence key with expected branch values; regenerate the suite or use answers.json for verdicts only"
+                    )?,
+                    &receipts,
+                    &mut grade,
+                )?;
+                let families = family_scores(cases, &key, &grade)?;
+                (grade, Some(families))
+            } else {
+                (grade(&input(&answer_key)?, &verdicts)?, None)
+            };
+            let (grade, families) = report;
+            let mut report = serde_json::to_value(&grade)?;
+            if let Some(families) = families {
+                report["mode"] = json!("receipts");
+                report["by_family"] = serde_json::to_value(families)?;
+            } else {
+                report["mode"] = json!("verdicts_only");
+            }
+            print(report)?;
+            ensure!(grade.correct == grade.total, "conformance disagreement");
             Ok(())
         }
         ArchiveCommand::Trial { directory } => print(fixture::trial(&directory)?),
@@ -468,10 +504,9 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
                         note: note.as_deref(),
                         access,
                     },
-                    f,
                 )?)
             } else {
-                print(db.capture(source, &media, chunk_size, access.unwrap_or(public), f)?)
+                print(db.capture(source, &media, chunk_size, access.unwrap_or(public))?)
             }
         }
         ArchiveCommand::Recover {
@@ -487,7 +522,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
         }
         ArchiveCommand::Select { head, request } => {
             let db = open()?;
-            print(db.select(&db.active_head(head)?, &input(&request)?, f)?)
+            print(db.select(&db.head(head)?, &input(&request)?)?)
         }
         ArchiveCommand::Execute {
             head,
@@ -497,12 +532,11 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
         } => {
             let mut db = open()?;
             print(db.execute_payload_check(
-                &db.active_head(head)?,
+                &db.head(head)?,
                 &input(&request)?,
                 &[public_key].into(),
                 &signing_key(&witness_key)?,
                 unix_time()?,
-                f,
             )?)
         }
         ArchiveCommand::Init => {
@@ -523,17 +557,43 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
             print(head)
         }
         ArchiveCommand::Heads => print(reader()?.releases()?),
-        ArchiveCommand::Blob { file, access } => {
-            print(open()?.blob(&load(&file, MAX_BYTES)?, access.unwrap_or(public))?)
+        ArchiveCommand::Blob {
+            file,
+            access,
+            status,
+        } => {
+            let (id, availability) =
+                open()?.store_blob(&load(&file, MAX_BYTES)?, access.unwrap_or(public))?;
+            if status {
+                print(json!({"id": id, "availability": availability}))
+            } else {
+                ensure!(
+                    availability == crate::store::ObjectAvailability::Available,
+                    "blob {id} was withdrawn locally"
+                );
+                print(id)
+            }
         }
         ArchiveCommand::Wire { file } => {
             let db = open()?;
             let bytes = load(&file, MAX_BYTES)?;
-            let r = Record::decode(&bytes, f)?;
-            print(db.record(&r, f)?)
+            let r = Record::decode(&bytes)?;
+            print(db.record(&r)?)
         }
-        ArchiveCommand::Put { file, access } => {
-            print(open()?.document(&input::<Document>(&file)?, f, access.unwrap_or(public))?)
+        ArchiveCommand::Put {
+            file,
+            access,
+            profile,
+        } => {
+            let mut document = input::<Document>(&file)?;
+            if let Some(id) = profile {
+                ensure!(
+                    document.profile.is_none_or(|pin| pin == id),
+                    "conflicting document profile"
+                );
+                document.profile = Some(id);
+            }
+            print(open()?.document(&document, access.unwrap_or(public))?)
         }
         ArchiveCommand::Snapshot {
             source,
@@ -626,35 +686,57 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
             budget,
             depth,
             purpose,
-            compact,
             after,
+        } => print(reader()?.argument_graph_at(head, id, &purpose, budget, depth, after)?),
+        ArchiveCommand::Assess {
+            head,
+            query,
+            explain_warrants,
         } => {
-            let db = reader()?;
-            let report = if compact {
-                db.argument_graph_at(head, id, &purpose, budget, depth, after)?
-            } else {
-                db.argument_graph(&db.active_head(head)?, id, &purpose, budget, depth)?
-            };
-            print(report)
-        }
-        ArchiveCommand::Assess { head, query } => {
             let q = input(&query)?;
             evaluation::check_receipt_budget(&q)?;
             let db = open()?;
-            let s = db.active_head(head)?;
-            let r = evaluation::assess(&db, &s, &q)?;
-            let id = evaluation::deposit_receipt(&db, &s, &q, &r, f)?;
-            print(json!({"id":id,"receipt":r}))
+            let (id, r) = db.assess_and_deposit(head, &q)?;
+            let mut output = json!({"id":id,"receipt":r});
+            if explain_warrants {
+                let mut details = std::collections::BTreeMap::new();
+                for proof in &r.argument_evidence {
+                    let ids = std::iter::once(proof.argument)
+                        .chain(
+                            proof
+                                .sources
+                                .iter()
+                                .flat_map(|source| [source.record, source.source]),
+                        )
+                        .chain(
+                            r.checks[proof.checks.clone()]
+                                .iter()
+                                .flat_map(|check| check.inputs.iter().copied()),
+                        )
+                        .chain(
+                            proof
+                                .reviews
+                                .iter()
+                                .flat_map(|review| [review.profile, review.review]),
+                        );
+                    for record in ids.filter(|id| id.is_record()) {
+                        details
+                            .entry(record)
+                            .or_insert_with(|| db.read_head(head, record, "read").ok());
+                    }
+                }
+                output["warrant_records"] = json!(details);
+            }
+            print(output)
         }
         ArchiveCommand::Replay(DeferredArgs(research::ReplayArguments {
             receipt,
             head,
-            mapping,
             require_match,
         })) => {
             let db = reader()?;
             let report = match head {
-                Some(head) => db.replay_assessment_at(head, receipt, &mapping)?,
+                Some(head) => db.replay_assessment_at(head, receipt)?,
                 None => db.replay_local_assessment(receipt)?,
             };
             let matches = report.matches;
@@ -669,9 +751,8 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
             receipt,
             head,
             argument,
-            mapping,
             at,
-        })) => print(open()?.reassess_with_mappings(head, receipt, &argument, &mapping, at, f)?),
+        })) => print(open()?.reassess(head, receipt, &argument, at)?),
         ArchiveCommand::Export {
             head,
             member,
@@ -681,18 +762,12 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
             limit,
             stream,
             paged,
-            legacy_page,
         } => {
             let db = reader()?;
-            let head = db.current_head_id(head)?;
             if paged {
                 ensure!(purpose == "read", "incremental pages require read purpose");
                 let limit = limit.unwrap_or(64);
-                let page = if legacy_page {
-                    db.export_legacy_exchange_page(head, after, limit)?
-                } else {
-                    db.export_exchange_page(head, after, limit)?
-                };
+                let page = db.export_exchange_page(head, after, limit)?;
                 output_json(&path, &page)?;
                 return print(page.progress());
             }
@@ -717,7 +792,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
                 })?;
                 return print(json!({"head":head,"continuation":null,"packets":count}));
             }
-            let s = db.active_head(head)?;
+            let s = db.head(head)?;
             let packet = if limit.is_some() || after.is_some() {
                 db.export_page(&s, &purpose, after, limit.unwrap_or(usize::MAX))?
             } else {
@@ -737,27 +812,20 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
             max_bytes,
             paged,
             member_head,
-            legacy_page,
             expected_head,
         } => {
             let file = File::open(file)?;
             if paged {
                 let page = crate::store::ExchangePage::read(file)?;
-                let head = expected_head
-                    .or_else(|| legacy_page.then(|| page.progress().head))
-                    .context(
-                        "verified paged import requires an independently obtained --expected-head",
-                    )?;
+                let head = expected_head.context(
+                    "verified paged import requires an independently obtained --expected-head",
+                )?;
                 ensure!(
                     page.progress().head == head,
                     "exchange page does not match expected head"
                 );
                 let mut db = open()?;
-                let progress = if legacy_page {
-                    db.import_legacy_exchange_page(head, &page)?
-                } else {
-                    db.import_pinned_exchange_page(head, &page)?
-                };
+                let progress = db.import_pinned_exchange_page(head, &page)?;
                 return print(progress);
             }
             let mut db = open()?;
@@ -783,43 +851,34 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
             receipt,
             key,
             output: path,
+            access,
         } => {
             let db = open()?;
-            let disclosure =
-                db.project_hull(&db.active_head(head)?, receipt, &signing_key(&key)?, f)?;
+            let disclosure = db.project_hull_with_access(
+                &db.head(head)?,
+                receipt,
+                &signing_key(&key)?,
+                access.unwrap_or_else(|| Id::blob(profile::READ_ONLY)),
+            )?;
             output_json(&path, &disclosure.packet)?;
             print(
                 json!({"head":disclosure.packet.head,"queries":disclosure.queries,"private_mapping":disclosure.private_mapping}),
             )
         }
-        ArchiveCommand::Migrate { head, issuer } => {
-            let db = open()?;
-            print(db.migrate(&db.active_head(head)?, f, &issuer)?)
-        }
-        ArchiveCommand::Mapping { head, id } => {
-            let db = reader()?;
-            print(db.verify_mapping(&db.active_head(head)?, id)?)
-        }
         ArchiveCommand::Impact {
             head,
             notice,
-            mapping,
             policy,
             budget,
             compact,
-        } => print(reader()?.impact_head(head, notice, &mapping, budget, policy, compact)?),
+        } => print(reader()?.impact_head(head, notice, budget, policy, compact)?),
         ArchiveCommand::Adopt {
             head,
             request,
             controller_key,
         } => {
             let db = open()?;
-            print(db.adoption(
-                &db.active_head(head)?,
-                &input(&request)?,
-                &[controller_key].into(),
-                f,
-            )?)
+            print(db.adoption(&db.head(head)?, &input(&request)?, &[controller_key].into())?)
         }
         ArchiveCommand::Label {
             head,
@@ -830,16 +889,15 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
         } => {
             let db = open()?;
             print(db.label(
-                &db.active_head(head)?,
+                &db.head(head)?,
                 receipt,
                 &origin,
                 check.as_deref(),
                 condition,
-                f,
             )?)
         }
         ArchiveCommand::Train { request } => {
-            print(open()?.training_manifest(&input::<learning::TrainingRequest>(&request)?, f)?)
+            print(open()?.training_manifest(&input::<learning::TrainingRequest>(&request)?)?)
         }
         ArchiveCommand::Sign {
             head,
@@ -849,18 +907,27 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
             scope,
         } => {
             let db = open()?;
-            let snapshot = db.active_head(head)?;
-            if let Some(exclusion) = evaluation::notice_coverage::Exclusion::for_role(&role) {
+            let snapshot = db.head(head)?;
+            if role == evaluation::notice_coverage::ROLE {
                 ensure!(
                     scope == evaluation::notice_coverage::SCOPE,
                     "invalid notice coverage scope"
                 );
-                return print(exclusion.certify(&db, &snapshot, id, &signing_key(&key)?, f)?);
+                return print(db.certify_notice_search_exclusion(
+                    &snapshot,
+                    id,
+                    &signing_key(&key)?,
+                )?);
             }
             db.resolve(&snapshot, id, "read")?;
             print(db.document(
-                &profile::attest(id, &scope, &role, "research-policy-1", &signing_key(&key)?)?,
-                f,
+                &profile::attest(
+                    id,
+                    &scope,
+                    &role,
+                    profile::RESEARCH_POLICY,
+                    &signing_key(&key)?,
+                )?,
                 public,
             )?)
         }
@@ -873,14 +940,13 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
             public_key,
         } => {
             let db = reader()?;
-            if let Some(exclusion) = evaluation::notice_coverage::Exclusion::for_role(&role) {
+            if role == evaluation::notice_coverage::ROLE {
                 ensure!(
                     scope == evaluation::notice_coverage::SCOPE,
                     "invalid notice coverage scope"
                 );
-                exclusion.verify_at(
-                    &db,
-                    &db.active_head(head)?,
+                db.verify_notice_search_exclusion(
+                    &db.head(head)?,
                     target,
                     attestation,
                     &[public_key].into(),
@@ -893,7 +959,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
                 target,
                 &scope,
                 &role,
-                "research-policy-1",
+                profile::RESEARCH_POLICY,
                 &[public_key].into(),
             )?;
             print("pass")
@@ -906,7 +972,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
         } => {
             let mut db = open()?;
             print(db.reserve(
-                &db.active_head(head)?,
+                &db.head(head)?,
                 &input::<executor::Request>(&request)?,
                 &[public_key].into(),
                 unix_time()?,
@@ -921,7 +987,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
         } => {
             let db = open()?;
             db.reconcile_attempt(
-                &db.active_head(head)?,
+                &db.head(head)?,
                 &attempt,
                 occurrence,
                 signature,
