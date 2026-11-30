@@ -7,6 +7,7 @@ mod point;
 
 pub use inventory::Manifest;
 pub mod custody;
+mod schema;
 mod search_index;
 pub mod sharing;
 mod snapshot;
@@ -34,7 +35,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    ops::Bound::{Excluded, Unbounded},
     path::Path,
     time::Duration,
 };
@@ -49,20 +49,39 @@ pub struct Page {
     pub head: Id,
     pub ids: Vec<Id>,
     pub after: Option<Id>,
+    /// Record identifiers inspected on this page, including filtered and unreadable records.
     pub examined: usize,
     pub excluded: usize,
     pub ranking: &'static str,
     pub source: String,
 }
-// SQLite identifies the file owner separately from its schema revision.
-const APPLICATION_ID: u32 = u32::from_be_bytes(*b"NAOM");
-const ARCHIVE_LAYOUT: u32 = 1;
+/// Archive conditions with a stable identity for automated callers.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ArchiveError {
+    UnsupportedArchiveSchema,
+    UnknownSnapshot,
+    StagingLimitExceeded,
+}
+
+impl std::fmt::Display for ArchiveError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::UnsupportedArchiveSchema => "unsupported archive schema",
+            Self::UnknownSnapshot => "unknown snapshot",
+            Self::StagingLimitExceeded => "archive staging limit exceeded",
+        })
+    }
+}
+impl std::error::Error for ArchiveError {}
 
 pub struct Archive {
     pub(crate) db: Connection,
 }
 #[derive(Serialize)]
 pub struct ArchiveStatus {
+    pub reservation_ledger: String,
     pub full_snapshot: Option<WorkingSnapshot>,
     pub search_head: Option<Id>,
     pub search_pinned: bool,
@@ -92,59 +111,47 @@ impl Archive {
                 return Err(e.into());
             }
         }
-        Self::init(Connection::open(path)?)
+        Self::init(Connection::open(path)?, true)
     }
-    /// Open an existing archive in the current layout.
+    #[cfg(feature = "cli")]
+    pub(crate) fn open_existing(path: &Path) -> Result<Self> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        Self::init(db, false)
+    }
+
+    /// Open an existing archive with the current schema.
     pub fn open_for_read(path: impl AsRef<Path>) -> Result<Self> {
         Self::custody_reader(path)
     }
-    fn check_layout(db: &Connection) -> Result<()> {
-        let owner: u32 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
-        let revision: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(
-            owner == APPLICATION_ID && revision == ARCHIVE_LAYOUT,
-            "unsupported archive layout"
-        );
-        Ok(())
-    }
     pub fn memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, true)
     }
-    fn init(db: Connection) -> Result<Self> {
+    fn init(db: Connection, allow_create: bool) -> Result<Self> {
         db.busy_timeout(Duration::from_secs(10))?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
+        // BEGIN IMMEDIATE allocates the first page even on a new database.
+        let empty = allow_create
+            && db.pragma_query_value(None, "page_count", |row| row.get::<_, u32>(0))? == 0;
         let archive = Self { db };
         let tx = rusqlite::Transaction::new_unchecked(
             &archive.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        let populated: bool =
-            tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| {
-                row.get(0)
-            })?;
-        if populated {
-            Self::check_layout(&tx)?;
+        // A concurrent opener may have initialized the empty file before we took the lock.
+        let initialize = empty
+            && tx.query_row(
+                "SELECT application_id=0 AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema)
+                 FROM pragma_application_id",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?;
+        if !initialize {
+            schema::check(&tx)?;
             tx.commit()?;
             return Ok(archive);
         }
-        let unclaimed: bool = tx.query_row(
-            "SELECT application_id=0 AND user_version=0 FROM pragma_application_id,pragma_user_version",
-            [], |row| row.get(0))?;
-        ensure!(unclaimed, "unsupported archive layout");
-        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-        tx.pragma_update(None, "user_version", ARCHIVE_LAYOUT)?;
-        tx.execute_batch("
-        CREATE TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY, data BLOB, access TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS heads(id TEXT PRIMARY KEY, manifest BLOB NOT NULL);
-        CREATE TABLE IF NOT EXISTS rep_imported_heads(head TEXT PRIMARY KEY REFERENCES heads(id));
-        CREATE TABLE IF NOT EXISTS rep_search_selection(singleton INTEGER PRIMARY KEY CHECK(singleton=1), head TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS releases(head TEXT PRIMARY KEY REFERENCES heads(id));
-        CREATE TABLE IF NOT EXISTS suspended_releases(head TEXT PRIMARY KEY REFERENCES releases(head));
-        CREATE VIEW IF NOT EXISTS available_releases AS SELECT head FROM releases EXCEPT SELECT head FROM suspended_releases;
-        CREATE TABLE IF NOT EXISTS limits(resource TEXT PRIMARY KEY, capacity INTEGER NOT NULL CHECK(capacity>=0));
-        CREATE TABLE IF NOT EXISTS revocations(authority TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, request BLOB NOT NULL, state TEXT NOT NULL, witness TEXT);")?;
-        archive.init_custody()?;
+        tx.pragma_update(None, "application_id", schema::APPLICATION_ID)?;
+        tx.execute_batch(schema::ARCHIVE)?;
         for bytes in [PUBLIC, READ_ONLY, PROFILE] {
             archive.blob(bytes, Id::blob(PUBLIC))?;
         }
@@ -480,8 +487,7 @@ impl Archive {
         after: Option<Id>,
     ) -> Result<Page> {
         let mut page = Page::start(s.id()?, &s.source, budget)?;
-        let bound = after.map_or(Unbounded, Excluded);
-        let finished = s.objects.range((bound, Unbounded)).all(|&id| {
+        let finished = s.records_after(after).all(|id| {
             page.examine(
                 id,
                 budget,
@@ -510,36 +516,39 @@ impl Archive {
             let manifest = self.active_manifest(head)?;
             let mut page = Page::start(manifest.id()?, &manifest.source, budget)?;
             let mut tree = custody::tree::Tree::new(&self.db);
-            let finished = manifest.scan_after(&self.db, after, |id| {
-                Ok(page.examine(
-                    id,
-                    budget,
-                    || {
-                        ensure!(id.is_record(), "expected record");
-                        let (bytes, _) = self.resolve_inventory_member(
-                            &manifest,
-                            id,
-                            purpose,
-                            purpose == "read",
-                            &mut tree,
-                        )?;
-                        Self::decode_document(&bytes, |profile| {
-                            Ok(self
-                                .resolve_member_in(
-                                    &manifest,
-                                    profile,
-                                    purpose,
-                                    purpose == "read",
-                                    &mut tree,
-                                )?
-                                .0)
-                        })
-                    },
-                    kind,
-                    subject,
-                    scope,
-                ))
-            })?;
+            let finished = manifest.scan_records_after(
+                &mut custody::tree::Tree::new(&self.db),
+                after,
+                |id| {
+                    Ok(page.examine(
+                        id,
+                        budget,
+                        || {
+                            let (bytes, _) = self.resolve_inventory_member(
+                                &manifest,
+                                id,
+                                purpose,
+                                purpose == "read",
+                                &mut tree,
+                            )?;
+                            Self::decode_document(&bytes, |profile| {
+                                Ok(self
+                                    .resolve_member_in(
+                                        &manifest,
+                                        profile,
+                                        purpose,
+                                        purpose == "read",
+                                        &mut tree,
+                                    )?
+                                    .0)
+                            })
+                        },
+                        kind,
+                        subject,
+                        scope,
+                    ))
+                },
+            )?;
             Ok(page.finish(finished))
         })
     }
@@ -572,18 +581,16 @@ impl Page {
         }
         self.examined += 1;
         self.after = Some(id);
-        if id.is_record() {
-            match read() {
-                Ok(d)
-                    if kind.is_none_or(|k| k == d.kind)
-                        && subject.is_none_or(|t| t == d.subject)
-                        && scope.is_none_or(|t| t == d.scope) =>
-                {
-                    self.ids.push(id)
-                }
-                Err(_) => self.excluded += 1,
-                _ => {}
+        match read() {
+            Ok(d)
+                if kind.is_none_or(|k| k == d.kind)
+                    && subject.is_none_or(|t| t == d.subject)
+                    && scope.is_none_or(|t| t == d.scope) =>
+            {
+                self.ids.push(id)
             }
+            Err(_) => self.excluded += 1,
+            _ => {}
         }
         true
     }

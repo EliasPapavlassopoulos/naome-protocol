@@ -1,8 +1,10 @@
 //! A synthetic critical edition with two readings of a single manuscript passage.
-use super::{fixture_key, put, query, sign};
+use super::{fixture_key, put, query, sign, withdrawal_tasks};
 use crate::{
-    conformance::{Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
-    evaluation::{Query, Status},
+    conformance::{
+        AdjudicatedCase, Cases, ExpectedArgument, RequiredCheck, SuiteKey, add_adjudicated_packet,
+    },
+    evaluation::{OpenTaskKey, Query, Standing, Status, WarrantBasis},
     profile::{Kind, Link, PUBLIC, RESEARCH_POLICY, link},
     store::{Archive, Snapshot},
     wire::Id,
@@ -259,50 +261,94 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
             ("s0", &edition.original, before),
             ("s1", &edition.corrected, after),
         ] {
-            let reading_evidence = || -> Result<Vec<_>> {
+            let objection = *edition
+                .query
+                .arguments
+                .last()
+                .expect("edition always has an objection");
+            let mut tasks = if suffix == "s1" {
+                withdrawal_tasks(objection, edition.erratum)
+            } else {
+                vec![]
+            };
+            match want {
+                "contested" => tasks.push(OpenTaskKey::new("adjudicate-conflict", None, &[])),
+                "unresolved" => tasks.push(OpenTaskKey::new("establish-warrant", None, &[])),
+                _ => {}
+            }
+            let reading = |name, query| -> Result<_> {
                 let mut checks = Vec::new();
+                let mut arguments = Vec::new();
                 for &id in &edition.query.arguments {
                     let arg = db.read(horizon, id, "read")?;
-                    let profile = arg.one("warrant-profile")?;
                     let review = arg.one("review")?;
-                    if suffix == "s1"
-                        && db
-                            .read(horizon, profile, "read")?
-                            .field::<String>("polarity")?
-                            == "con"
-                    {
+                    let (standing, sources) = if id == objection && suffix == "s1" {
                         checks.push(RequiredCheck::new(
                             id,
                             "scoped notice",
                             Status::Pass,
                             vec![edition.erratum],
                         ));
+                        (Standing::Unresolved, Vec::new())
                     } else {
+                        let profile = arg.one("warrant-profile")?;
                         checks.push(RequiredCheck::new(
                             id,
                             format!("warrant criterion {profile}/reading"),
                             Status::Pass,
                             vec![review],
                         ));
-                    }
+                        let sources = db
+                            .read(horizon, review, "read")?
+                            .roles("source-input")
+                            .collect();
+                        let standing = if id == objection {
+                            Standing::Refuted
+                        } else {
+                            Standing::Supported
+                        };
+                        (standing, sources)
+                    };
+                    arguments.push(
+                        ExpectedArgument::new(id, METHOD, WarrantBasis::Reviewed, Some(standing))
+                            .with_required_sources(review, sources),
+                    );
                 }
-                Ok(checks)
+                Ok(AdjudicatedCase {
+                    name,
+                    query,
+                    verdict: want,
+                    checks,
+                    tasks: tasks.clone(),
+                    arguments,
+                })
             };
-            let mut entries = vec![("reading", &edition.query, want, reading_evidence()?)];
+            let mut entries = vec![reading("reading", &edition.query)?];
             if reviews == Reviews::Both {
-                entries.push(("reversed-reviews", &reversed, want, reading_evidence()?));
+                entries.push(reading("reversed-reviews", &reversed)?);
             }
             if let Some(independence) = &edition.transcription_independence {
                 let argument = independence.arguments[0];
-                let witnesses = db
+                let witnesses: Vec<_> = db
                     .read(horizon, argument, "read")?
                     .roles("transcription")
                     .collect();
-                entries.push((
-                    "independent-witnesses",
-                    independence,
-                    "refuted",
-                    vec![
+                let mut expected = ExpectedArgument::new(
+                    argument,
+                    "source-independence",
+                    WarrantBasis::Computed,
+                    Some(Standing::Refuted),
+                )
+                .with_sources(argument, witnesses.iter().copied());
+                for &transcription in &witnesses {
+                    let manuscript = db.read(horizon, transcription, "read")?.one("manuscript")?;
+                    expected = expected.with_sources(transcription, [manuscript]);
+                }
+                entries.push(AdjudicatedCase {
+                    name: "independent-witnesses",
+                    query: independence,
+                    verdict: "refuted",
+                    checks: vec![
                         RequiredCheck::new(
                             argument,
                             "source-independence",
@@ -311,10 +357,13 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                         )
                         .with_branches(vec![json!({"documents":2,"distinct_source_records":1})]),
                     ],
-                ));
+                    tasks: vec![],
+                    arguments: vec![expected],
+                });
             }
             add_adjudicated_packet(
                 dir,
+                "textual-scholarship",
                 &format!("{name}-{suffix}"),
                 &db,
                 horizon,

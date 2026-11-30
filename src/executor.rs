@@ -1,5 +1,5 @@
 use crate::{
-    profile::{Kind, RESEARCH_POLICY, verify_attestation},
+    profile::{Document, Kind, RESEARCH_POLICY, verify_attestation},
     store::{Archive, Snapshot},
     wire::Id,
 };
@@ -28,7 +28,58 @@ pub enum Dispatch {
         witness: Option<String>,
     },
 }
+#[derive(Serialize)]
+pub struct ReadbackAttestation {
+    pub id: Id,
+    pub signer: String,
+    pub signature_valid: bool,
+    /// None until the recipient supplies its trusted readback keys for this question.
+    pub signer_trusted: Option<bool>,
+}
+
+impl ReadbackAttestation {
+    pub(crate) fn verify(
+        id: Id,
+        document: &Document,
+        target: Id,
+        scope: &str,
+        required_keys: Option<&BTreeSet<String>>,
+    ) -> Result<Self> {
+        let signer;
+        let keys = match required_keys {
+            Some(keys) => keys,
+            None => {
+                signer = BTreeSet::from([document.subject.clone()]);
+                &signer
+            }
+        };
+        verify_attestation(document, target, scope, "readback", RESEARCH_POLICY, keys)?;
+        Ok(Self {
+            id,
+            signer: document.subject.clone(),
+            signature_valid: true,
+            signer_trusted: required_keys.map(|_| true),
+        })
+    }
+}
+
+#[derive(Serialize)]
+pub struct ReconciledReadback {
+    pub execution_status: String,
+    pub occurrence: Id,
+    pub attestation: ReadbackAttestation,
+}
+
 impl Archive {
+    /// Stable identity of the single writable ledger for locally allocated resources.
+    pub fn reservation_ledger(&self) -> Result<String> {
+        Ok(self.db.query_row(
+            "SELECT id FROM reservation_ledger WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// An operator configures the shared pool once. A retry cannot replenish capacity.
     pub fn resource(&self, unit: &str, capacity: u64) -> Result<()> {
         ensure!(!unit.is_empty(), "empty unit");
@@ -45,6 +96,16 @@ impl Archive {
         r: &Request,
         keys: &BTreeSet<String>,
         now: u64,
+    ) -> Result<Dispatch> {
+        self.reserve_checked(s, r, keys, now, |_| Ok(()))
+    }
+    pub(crate) fn reserve_checked(
+        &mut self,
+        s: &Snapshot,
+        r: &Request,
+        keys: &BTreeSet<String>,
+        now: u64,
+        before_dispatch: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<Dispatch> {
         ensure!(
             !r.attempt.is_empty() && !r.costs.is_empty(),
@@ -82,6 +143,10 @@ impl Archive {
             RESEARCH_POLICY,
             keys,
         )?;
+        ensure!(
+            a.field::<String>("reservation_ledger")? == self.reservation_ledger()?,
+            "authority belongs to a different reservation ledger"
+        );
         let [begin, end]: [u64; 2] = a.field("valid")?;
         ensure!(
             begin <= now && now <= end,
@@ -130,8 +195,9 @@ impl Archive {
             );
         }
         drop(spent);
+        before_dispatch(self)?;
         tx.execute(
-            "INSERT INTO attempts VALUES(?,?,'execution-unknown',NULL)",
+            "INSERT INTO attempts(id,request,state) VALUES(?,?,'execution-unknown')",
             params![r.attempt, bytes],
         )?;
         tx.commit()?;
@@ -151,34 +217,41 @@ impl Archive {
         occurrence: Id,
         signature: Id,
         keys: &BTreeSet<String>,
-    ) -> Result<()> {
+    ) -> Result<ReconciledReadback> {
         let input: Vec<u8> =
             self.db
                 .query_row("SELECT request FROM attempts WHERE id=?", [attempt], |r| {
                     r.get(0)
                 })?;
         let req: Request = serde_json::from_slice(&input)?;
+        // The reservation already authenticated this exact decision. A readback-only
+        // disclosure needs to carry the witness and signature, not a second copy of it.
+        let decision = self.read_with(req.decision, |id| self.resolve_local(id))?;
         let d = self.read(s, occurrence, "read")?;
         ensure!(
             d.kind == Kind::Occurrence
                 && d.subject == req.subject
+                && d.scope == decision.scope
                 && d.field::<String>("attempt")? == attempt
                 && d.one("decision")? == req.decision,
             "wrong readback"
         );
-        verify_attestation(
+        let attestation = ReadbackAttestation::verify(
+            signature,
             &self.read(s, signature, "read")?,
             occurrence,
-            &d.scope,
-            "readback",
-            RESEARCH_POLICY,
-            keys,
+            &decision.scope,
+            Some(keys),
         )?;
         let state: String = d.field("execution")?;
         ensure!(
             ["observed", "not-executed"].contains(&state.as_str()),
             "invalid readback"
         );
+        if req.operation == "verify-payload" && state == "observed" {
+            d.field::<bool>("passed")
+                .context("observed payload check requires a boolean passed result")?;
+        }
         let updated = self.db.execute(
             "UPDATE attempts SET state=?,witness=? WHERE id=? AND (witness IS NULL OR witness=?)",
             params![
@@ -191,6 +264,10 @@ impl Archive {
         if updated == 0 {
             bail!("conflicting readbacks require investigation")
         }
-        Ok(())
+        Ok(ReconciledReadback {
+            execution_status: state,
+            occurrence,
+            attestation,
+        })
     }
 }

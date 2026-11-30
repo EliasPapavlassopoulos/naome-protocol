@@ -1,9 +1,9 @@
 use super::{
-    Assessment, Query, ReadInventory, Receipt, Standing, assess_with_inventory,
-    check_receipt_budget, receipt_document,
+    Assessment, OpenTask, OpenTaskKey, Query, ReadInventory, Receipt, Standing,
+    assess_with_inventory, check_receipt_budget, receipt_document,
 };
 use crate::{
-    profile::{Document, Kind, PUBLIC},
+    profile::{Document, Kind},
     store::{Archive, ByteBudget, InventoryReader, Snapshot},
     wire::Id,
 };
@@ -12,39 +12,147 @@ use rusqlite::{Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
+/// Evidence and argument selection for this judgement. Later snapshots require a new assessment.
+#[derive(Serialize)]
+pub struct AssessmentScope {
+    pub evidence_head: Id,
+    pub target: Id,
+    pub policy: Id,
+    pub selected_arguments: Vec<Id>,
+    pub freshness_at: Option<u64>,
+    pub reassessed_from: Option<Id>,
+}
+
+impl AssessmentScope {
+    pub(crate) fn new(head: Id, query: &Query, previous: Option<Id>) -> Self {
+        Self {
+            evidence_head: head,
+            target: query.target,
+            policy: query.policy,
+            selected_arguments: query.arguments.clone(),
+            freshness_at: query.current_at,
+            reassessed_from: previous,
+        }
+    }
+
+    pub(super) fn reported(document: &Document) -> Result<Self> {
+        let head = document.one("snapshot")?;
+        let query = document.field("original_query")?;
+        let previous = predecessor(document)?;
+        Ok(Self::new(head, &query, previous))
+    }
+}
+
 #[derive(Serialize)]
 pub struct ReceiptReplay {
     pub id: Id,
     pub head: Id,
     pub evaluator: String,
     pub matches: bool,
+    pub verification: &'static str,
+    pub assessment_scope: AssessmentScope,
     pub recorded_standing: Option<Standing>,
     pub replayed: Receipt,
+    /// Outstanding tasks reported by the predecessor identified in the assessment scope.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub carried_open_tasks: BTreeSet<OpenTask>,
 }
 
 #[derive(Serialize)]
 pub struct Reassessment {
     pub previous: Id,
+    pub assessment_scope: AssessmentScope,
     pub previous_head: Id,
     pub previous_standing: Option<Standing>,
     pub head: Id,
     pub id: Id,
     pub receipt: Receipt,
-    pub new_obligations: BTreeSet<String>,
-    pub cleared_obligations: BTreeSet<String>,
+    /// Outstanding tasks from the reported predecessor that this assessment could not revisit.
+    pub carried_open_tasks: BTreeSet<OpenTask>,
+    /// Task-key differences against the reported predecessor.
+    pub new_open_tasks: BTreeSet<OpenTask>,
+    pub cleared_open_tasks: BTreeSet<OpenTask>,
 }
 
 pub(crate) struct RebuiltReceipt {
     pub(crate) receipt: Receipt,
     pub(crate) bytes_left: ByteBudget,
-    identity: Id,
-    historical_public_identity: Id,
+    pub(crate) identity: Id,
+    carried_open_tasks: BTreeSet<OpenTask>,
 }
 
-impl RebuiltReceipt {
-    pub(crate) fn matches(&self, id: Id) -> bool {
-        self.identity == id || self.historical_public_identity == id
+impl Assessment {
+    /// Determine which reported tasks belong in the successor's comparison context.
+    fn unchecked_tasks(&self, previous: &BTreeSet<OpenTask>) -> BTreeSet<OpenTask> {
+        if previous.is_empty() {
+            return BTreeSet::new();
+        }
+        let mut accounted: BTreeSet<_> = self
+            .receipt
+            .open_tasks
+            .iter()
+            .map(|task| task.key.clone())
+            .collect();
+        for proof in &self.receipt.argument_evidence {
+            for review in &proof.reviews {
+                accounted.insert(OpenTaskKey::review_criterion(
+                    review.argument,
+                    review.profile,
+                    review.condition,
+                    &review.criterion,
+                ));
+            }
+        }
+        let complete = self.receipt.horizon_complete && self.receipt.frontier.is_empty();
+        let mut carried = BTreeSet::new();
+        for task in previous {
+            let key = &task.key;
+            if accounted.contains(key) {
+                continue;
+            }
+            let checked = match key.code.as_str() {
+                // A warrant can skip a review alternative even after examining its argument.
+                "review-criterion" => false,
+                "notice-freshness" => key
+                    .authority
+                    .as_ref()
+                    .is_some_and(|id| self.fresh_authorities.contains(id)),
+                _ => key
+                    .argument
+                    .map_or(complete, |id| self.checked_arguments.contains(&id)),
+            };
+            if !checked {
+                carried.insert(task.clone());
+            }
+        }
+        carried
     }
+}
+
+fn predecessor(document: &Document) -> Result<Option<Id>> {
+    document
+        .roles("reassessed-from")
+        .next()
+        .map(|_| document.one("reassessed-from"))
+        .transpose()
+}
+
+pub(super) fn carried_tasks(document: &Document) -> Result<Option<BTreeSet<OpenTask>>> {
+    predecessor(document)?
+        .map(|_| document.field("carried_open_tasks"))
+        .transpose()
+}
+
+fn reported_tasks(
+    document: &Document,
+    mut tasks: BTreeSet<OpenTask>,
+) -> Result<BTreeSet<OpenTask>> {
+    if let Some(mut carried) = carried_tasks(document)? {
+        let current: BTreeSet<_> = tasks.iter().map(|task| &task.key).collect();
+        carried.retain(|task| !current.contains(&task.key));
+        tasks.append(&mut carried);
+    }
+    Ok(tasks)
 }
 
 pub(crate) fn rebuild_receipt(
@@ -54,51 +162,45 @@ pub(crate) fn rebuild_receipt(
     query: &Query,
     recorded: &Document,
     inventory: &mut ReadInventory,
-    audit_public_id: Option<Id>,
 ) -> Result<RebuiltReceipt> {
     ensure!(
         historical.id()? == pinned_head,
         "receipt horizon differs from the pinned head"
     );
-    let Assessment {
-        receipt,
-        mut bytes_left,
-        ..
-    } = assess_with_inventory(store, historical, query, inventory)?;
-    let predecessor = recorded
-        .roles("reassessed-from")
-        .next()
-        .map(|_| recorded.one("reassessed-from"))
-        .transpose()?;
-    if let Some(predecessor) = predecessor {
+    recorded.field::<Receipt>("original_transcript")?;
+    let assessment = assess_with_inventory(store, historical, query, inventory)?;
+    let predecessor = predecessor(recorded)?;
+    let carried_open_tasks = if let Some(predecessor) = predecessor {
         let prior = saved_assessment(store, historical, predecessor)?;
         ensure!(
             prior.field::<Query>("original_query")?.target == query.target,
             "reassessment predecessor covers another target"
         );
-    }
-    let view = InventoryReader::materialized(store, historical);
-    let document = receipt_document(&view, pinned_head, query, &receipt, predecessor)?;
-    // The earlier public writer needs only the replayed content for an identity
-    // audit. Issuing a derivative always checks the source grants within budget.
-    let mut expected = document.encode(Id::blob(PUBLIC))?;
-    let historical_public_identity = Id::record(&expected.encode());
-    let identity = if audit_public_id == Some(historical_public_identity) {
-        historical_public_identity
+        let original: Receipt = prior.field("original_transcript")?;
+        assessment.unchecked_tasks(&reported_tasks(&prior, original.open_tasks)?)
     } else {
-        let acl = view.access_for_derivative(&document, &mut bytes_left, None)?;
-        if acl == PUBLIC {
-            historical_public_identity
-        } else {
-            expected.access = Id::blob(&acl);
-            Id::record(&expected.encode())
-        }
+        BTreeSet::new()
     };
+    let Assessment {
+        receipt,
+        mut read_budget,
+        ..
+    } = assessment;
+    let view = InventoryReader::materialized(store, historical);
+    let document = receipt_document(
+        &view,
+        pinned_head,
+        query,
+        &receipt,
+        predecessor.map(|id| (id, &carried_open_tasks)),
+    )?;
+    let grant = view.access_for_derivative(&document, read_budget.bytes_mut(), None)?;
+    let identity = Id::record(&document.encode(Id::blob(&grant))?.encode());
     Ok(RebuiltReceipt {
         receipt,
-        bytes_left,
+        bytes_left: read_budget.into_bytes(),
         identity,
-        historical_public_identity,
+        carried_open_tasks,
     })
 }
 
@@ -134,10 +236,9 @@ impl Archive {
             &query,
             &recorded,
             &mut ReadInventory::default(),
-            None,
         )?;
         ensure!(
-            rebuilt.matches(id),
+            rebuilt.identity == id,
             "receipt fields or dependencies do not replay; reassessment required"
         );
         Ok((recorded, historical, rebuilt))
@@ -187,15 +288,17 @@ impl Archive {
                 &query,
                 &recorded,
                 &mut ReadInventory::default(),
-                Some(id),
             )?;
             Ok(ReceiptReplay {
                 id,
                 head,
                 evaluator,
-                matches: replay.matches(id),
+                verification: "historical-replay-only",
+                assessment_scope: AssessmentScope::reported(&recorded)?,
+                matches: replay.identity == id,
                 recorded_standing: recorded.field("result")?,
                 replayed: replay.receipt,
+                carried_open_tasks: replay.carried_open_tasks,
             })
         })
     }
@@ -220,26 +323,39 @@ impl Archive {
             }
         }
         query.current_at = current_at.or(query.current_at);
+        let original_tasks = reported_tasks(&recorded, original.open_tasks)?;
         let mut assessment = super::assess_in(self, &view, &query, &mut ReadInventory::default())?;
-        let id = super::deposit_receipt_in(&view, &query, &mut assessment, Some(previous))?;
+        let carried_open_tasks = assessment.unchecked_tasks(&original_tasks);
+        let id = super::deposit_receipt_in(
+            &view,
+            &query,
+            &mut assessment,
+            Some((previous, &carried_open_tasks)),
+        )?;
         let receipt = assessment.receipt;
+        let difference = |left: &BTreeSet<OpenTask>, right: &BTreeSet<OpenTask>| -> BTreeSet<_> {
+            let keys: BTreeSet<_> = right.iter().map(|task| &task.key).collect();
+            left.iter()
+                .filter(|task| !keys.contains(&task.key))
+                .cloned()
+                .collect()
+        };
+        let new_open_tasks = difference(&receipt.open_tasks, &original_tasks);
+        let cleared_open_tasks = difference(&original_tasks, &receipt.open_tasks)
+            .difference(&carried_open_tasks)
+            .cloned()
+            .collect();
         let result = Reassessment {
+            assessment_scope: AssessmentScope::new(head, &query, Some(previous)),
             previous,
             previous_head: recorded.one("snapshot")?,
             previous_standing: original.result,
             head: view.id()?,
             id,
-            new_obligations: receipt
-                .obligations
-                .difference(&original.obligations)
-                .cloned()
-                .collect(),
-            cleared_obligations: original
-                .obligations
-                .difference(&receipt.obligations)
-                .cloned()
-                .collect(),
+            new_open_tasks,
+            cleared_open_tasks,
             receipt,
+            carried_open_tasks,
         };
         tx.commit()?;
         Ok(result)

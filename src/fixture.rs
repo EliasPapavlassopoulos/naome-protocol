@@ -1,5 +1,5 @@
 use crate::{
-    evaluation::{Query, Receipt, Standing, Status, assess, deposit_receipt},
+    evaluation::{OpenTaskKey, Query, Receipt, Standing, Status, WarrantBasis, assess},
     learning::{Example, TrainingRequest},
     profile::{Document, Kind, Link, PUBLIC, RESEARCH_POLICY, attest, link},
     store::{Archive, Snapshot},
@@ -17,6 +17,12 @@ mod survey;
 
 const SUBJECT: &str = "bar-7";
 const SCOPE: &str = "transition-1";
+fn withdrawal_tasks(argument: Id, notice: Id) -> Vec<OpenTaskKey> {
+    vec![
+        OpenTaskKey::new("notice-withdraw", Some(argument), &[notice]),
+        OpenTaskKey::new("check", Some(argument), &[]).criterion(None, "argument warrant"),
+    ]
+}
 pub fn fixture_key(n: u8) -> SigningKey {
     SigningKey::from_bytes(&[n; 32])
 }
@@ -113,7 +119,7 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
     let calibration = bar(
         store,
         Kind::Calibration,
-        json!({"bias":0,"mode":"axial","interval":[1,8]}),
+        json!({"unit":"um","bias":0,"mode":"axial","interval":[1,8]}),
         vec![],
     )?;
     let guarantee = bar(
@@ -165,7 +171,7 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
         let claim = bar(
             store,
             Kind::Claim,
-            json!({"predicate":predicate,"threshold":200,"band":[210,300]}),
+            json!({"unit":"um","predicate":predicate,"threshold":200,"band":[210,300]}),
             vec![],
         )?;
         let argument = bar(
@@ -195,13 +201,11 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
             current_at: None,
         });
     }
-    let s = store.snapshot("East", [feature_cutoff].into())?;
-    let s0 = s.id()?;
+    let s0 = store.snapshot_id("East", [feature_cutoff].into())?;
     let mut receipts = vec![];
     let mut labels = vec![];
     for q in &queries {
-        let receipt = assess(store, &s, q)?;
-        let id = deposit_receipt(store, &s, q, &receipt)?;
+        let (id, _) = store.assess_and_deposit(s0, q)?;
         sign(store, id, SCOPE, "assessor", 4)?;
         receipts.push(id);
         let receipt_head = store.snapshot("East receipts", [s0].into())?;
@@ -221,12 +225,11 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
         arguments: vec![control_arg],
         ..queries[0].clone()
     };
-    let result = assess(store, &s, &control_query)?;
+    let (id, result) = store.assess_and_deposit(s0, &control_query)?;
     ensure!(
         result.result == Some(Standing::Supported),
         "control readback mismatch"
     );
-    let id = deposit_receipt(store, &s, &control_query, &result)?;
     let control_label = store.label(
         &store.snapshot("control readback", [s0].into())?,
         id,
@@ -302,7 +305,7 @@ pub fn notice(store: &Archive, calibration: Id, bias: i64, issuer: u8) -> Result
         Kind::Occurrence,
         &lab,
         SCOPE,
-        json!({"bias":bias,"source":"synthetic reference comparison"}),
+        json!({"unit":"um","bias":bias,"source":"synthetic reference comparison"}),
         vec![],
     )?;
     let id = put(
@@ -310,12 +313,37 @@ pub fn notice(store: &Archive, calibration: Id, bias: i64, issuer: u8) -> Result
         Kind::Notice,
         &lab,
         SCOPE,
-        json!({"bias":bias,"mode":"axial","interval":[1,1],"reason":"shared differential calibration bias"}),
+        json!({"unit":"um","bias":bias,"mode":"axial","interval":[1,1],"reason":"shared differential calibration bias"}),
         vec![link("calibration", calibration), link("evidence", report)],
     )?;
     sign(store, id, SCOPE, "calibration", issuer)?;
     Ok(id)
 }
+fn check_measurement(
+    index: usize,
+    receipt: &Receipt,
+    expected: Standing,
+    expected_branches: &[([i64; 2], &str)],
+) -> Result<()> {
+    ensure!(
+        (index < 2 && receipt.result.is_none()) || (index >= 2 && receipt.result == Some(expected)),
+        "unexpected assessment: {receipt:?}"
+    );
+    let mut branches: Vec<_> = receipt
+        .branches
+        .iter()
+        .map(|row| (row["hull"].to_string(), row["score"].to_string()))
+        .collect();
+    let mut expected: Vec<_> = expected_branches
+        .iter()
+        .map(|(hull, score)| (json!(hull).to_string(), json!(score).to_string()))
+        .collect();
+    branches.sort();
+    expected.sort();
+    ensure!(branches == expected, "branch disagreement");
+    Ok(())
+}
+
 pub fn trial(directory: &Path) -> Result<Value> {
     std::fs::create_dir_all(directory)?;
     let a_path = directory.join("east.sqlite");
@@ -333,7 +361,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
     let i = seed(&a)?;
     let s0 = a.head(i.s0)?;
     let published = a.head(i.published)?;
-    b.import(&a.export(&published, "read")?)?;
+    b.import_trusted_bundle(&a.export(&published, "read")?)?;
     let native_queries: Vec<_> = i
         .queries
         .iter()
@@ -344,37 +372,15 @@ pub fn trial(directory: &Path) -> Result<Value> {
         })
         .collect();
     let run = |store: &Archive,
-               s: &Snapshot,
-               qs: &[Query],
-               expected: Standing,
-               hulls: &[[i64; 2]],
-               score: &[&str]|
-     -> Result<Vec<Receipt>> {
-        let mut results = vec![];
-        for (idx, q) in qs.iter().enumerate() {
-            let r = assess(store, s, q)?;
-            ensure!(
-                r.branches.len() == hulls.len()
-                    && (idx < 2 && r.result.is_none() || idx >= 2 && r.result == Some(expected)),
-                "unexpected assessment: {:?}",
-                r
-            );
-            let mut branches: Vec<_> = r
-                .branches
-                .iter()
-                .map(|row| (row["hull"].to_string(), row["score"].to_string()))
-                .collect();
-            branches.sort();
-            let mut want: Vec<_> = hulls
-                .iter()
-                .zip(score)
-                .map(|(h, s)| (json!(h).to_string(), json!(s).to_string()))
-                .collect();
-            want.sort();
-            ensure!(branches == want, "branch disagreement");
-            results.push(r);
+               view: &Snapshot,
+               queries: &[Query],
+               expected,
+               branches: &[([i64; 2], &str)]|
+     -> Result<()> {
+        for (index, query) in queries.iter().enumerate() {
+            check_measurement(index, &assess(store, view, query)?, expected, branches)?;
         }
-        Ok(results)
+        Ok(())
     };
     let full0 = b.head(i.published)?;
     run(
@@ -382,24 +388,17 @@ pub fn trial(directory: &Path) -> Result<Value> {
         &full0,
         &native_queries,
         Standing::Supported,
-        &[[220, 290]],
-        &["pass"],
+        &[([220, 290], "pass")],
     )?;
     let n = notice(&a, i.calibration, 80, 1)?;
     let west = a.snapshot("West", [published.id()?].into())?;
-    b.import(&a.export(&west, "read")?)?;
+    b.import_trusted_bundle(&a.export(&west, "read")?)?;
     let s1 = b.snapshot("reconciled-S1", [west.id()?, full0.id()?].into())?;
-    let changed = run(
-        &b,
-        &s1,
-        &native_queries,
-        Standing::Refuted,
-        &[[140, 210]],
-        &["fail"],
-    )?;
-    let mut new_receipts = vec![];
-    for (q, r) in native_queries.iter().zip(&changed) {
-        new_receipts.push(deposit_receipt(&b, &s1, q, r)?);
+    let mut new_receipts = Vec::new();
+    for (index, query) in native_queries.iter().enumerate() {
+        let (id, receipt) = b.assess_and_deposit(s1.id()?, query)?;
+        check_measurement(index, &receipt, Standing::Refuted, &[([140, 210], "fail")])?;
+        new_receipts.push(id);
     }
     let scored = b.snapshot("West labels", [s1.id()?].into())?;
     for &id in &new_receipts {
@@ -407,19 +406,17 @@ pub fn trial(directory: &Path) -> Result<Value> {
     }
     let m = notice(&b, i.calibration, 10, 2)?;
     let s2 = b.snapshot("reconciled-S2", [s1.id()?].into())?;
-    a.import(&b.export(&s2, "read")?)?;
+    a.import_trusted_bundle(&b.export(&s2, "read")?)?;
     let original_queries = &i.queries;
     for (archive, queries) in [(&a, original_queries), (&b, &native_queries)] {
-        let conflicts = run(
-            archive,
-            &s2,
-            queries,
-            Standing::Contested,
-            &[[140, 210], [210, 280]],
-            &["fail", "pass"],
-        )?;
-        for (q, r) in queries.iter().zip(&conflicts) {
-            let receipt = deposit_receipt(archive, &s2, q, r)?;
+        for (index, query) in queries.iter().enumerate() {
+            let (receipt, r) = archive.assess_and_deposit(s2.id()?, query)?;
+            check_measurement(
+                index,
+                &r,
+                Standing::Contested,
+                &[([140, 210], "fail"), ([210, 280], "pass")],
+            )?;
             let head = archive.snapshot("conflict receipts", [s2.id()?].into())?;
 
             archive.label(&head, receipt, "synthetic", None, None)?;
@@ -448,11 +445,10 @@ pub fn trial(directory: &Path) -> Result<Value> {
         &s0,
         &i.queries,
         Standing::Supported,
-        &[[220, 290]],
-        &["pass"],
+        &[([220, 290], "pass")],
     )?;
     let disclosure = b.project_hull(&s2, new_receipts[0], &fixture_key(3))?;
-    p.import(&disclosure.packet)?;
+    p.import_trusted_bundle(&disclosure.packet)?;
     let restricted = disclosure.packet.snapshot;
     let qs = disclosure.queries;
     run(
@@ -460,14 +456,13 @@ pub fn trial(directory: &Path) -> Result<Value> {
         &restricted,
         &qs,
         Standing::Unresolved,
-        &[[140, 210]],
-        &["fail"],
+        &[([140, 210], "fail")],
     )?;
     use crate::conformance::{
-        Cases, MEASUREMENT_CASES, RequiredCheck, SuiteKey, add_adjudicated_packet,
-        save_family_cases,
+        AdjudicatedCase, Cases, ExpectedArgument, MEASUREMENT_CASES, RequiredCheck, SuiteKey,
+        add_adjudicated_packet, save_json,
     };
-    let mut measurement = Cases::new();
+    let mut cases = Cases::new();
     let mut key = SuiteKey::default();
     // These expectations come from the two recorded intervals and the specified bias.
     let measured_branch = |bias: i64, notice: Option<Id>, score: &str, physical: &str| {
@@ -527,6 +522,18 @@ pub fn trial(directory: &Path) -> Result<Value> {
         for ((suffix, q), outcome) in MEASUREMENT_CASES.into_iter().zip(qs).zip(want) {
             let argument = q.arguments[0];
             let inputs = archive.read(view, argument, "read")?;
+            let source_roles: &[&str] = if name == "restricted" {
+                &["projection"]
+            } else {
+                &[
+                    "plan",
+                    "release",
+                    "calibration",
+                    "reading",
+                    "guarantee",
+                    "stability",
+                ]
+            };
             let check = if name == "restricted" {
                 let projection = vec![inputs.one("projection")?];
                 if outcome == "unresolved" {
@@ -542,39 +549,66 @@ pub fn trial(directory: &Path) -> Result<Value> {
                     inputs.roles("reading").collect(),
                 )
             };
-            entries.push((
-                suffix,
-                q,
-                outcome,
-                vec![check.with_branches(branches.clone())],
-            ));
+            entries.push(AdjudicatedCase {
+                name: suffix,
+                query: q,
+                verdict: outcome,
+                checks: vec![check.with_branches(branches.clone())],
+                tasks: match outcome {
+                    "contested" => vec![OpenTaskKey::new("adjudicate-conflict", None, &[])],
+                    "unresolved" => vec![
+                        OpenTaskKey::new(
+                            "joint-bound-warrant",
+                            Some(argument),
+                            &[inputs.one("projection")?],
+                        ),
+                        OpenTaskKey::new("establish-warrant", None, &[]),
+                    ],
+                    _ => vec![],
+                },
+                arguments: vec![
+                    ExpectedArgument::new(
+                        argument,
+                        if name == "restricted" {
+                            "certified-hull"
+                        } else {
+                            "simultaneous-bounds"
+                        },
+                        if name == "restricted" {
+                            WarrantBasis::Attested
+                        } else {
+                            WarrantBasis::Computed
+                        },
+                        match outcome {
+                            "supported" => Some(Standing::Supported),
+                            "refuted" => Some(Standing::Refuted),
+                            "unresolved" => Some(Standing::Unresolved),
+                            "contested" => Some(Standing::Contested),
+                            _ => None,
+                        },
+                    )
+                    .with_sources(
+                        argument,
+                        source_roles.iter().flat_map(|role| inputs.roles(role)),
+                    ),
+                ],
+            });
         }
         add_adjudicated_packet(
             &case_dir,
+            "metrology",
             name,
             archive,
             view,
             entries,
-            (&mut measurement, &mut key),
+            (&mut cases, &mut key),
         )?;
     }
-    let mut manuscript = Cases::new();
-    let mut proof = Cases::new();
-    let mut survey = Cases::new();
-    manuscript::add_to_suite(&case_dir, &mut manuscript, &mut key)?;
-    proof::add_to_suite(&case_dir, &mut proof, &mut key)?;
-    survey::add_to_suite(&case_dir, &mut survey, &mut key)?;
-    save_family_cases(
-        &case_dir.join("cases.json"),
-        [
-            ("metrology", measurement),
-            ("textual-scholarship", manuscript),
-            ("mathematics", proof),
-            ("survey-research", survey),
-        ],
-    )?;
-    crate::conformance::save_json(&case_dir.join("answers.json"), &key.answers)?;
-    crate::conformance::save_json(&case_dir.join("evidence.json"), &key.evidence)?;
+    manuscript::add_to_suite(&case_dir, &mut cases, &mut key)?;
+    proof::add_to_suite(&case_dir, &mut cases, &mut key)?;
+    survey::add_to_suite(&case_dir, &mut cases, &mut key)?;
+    save_json(&case_dir.join("cases.json"), &cases)?;
+    save_json(&case_dir.join("evidence.json"), &key)?;
     Ok(json!({
         "fixture": i,
         "native_queries": native_queries,

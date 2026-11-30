@@ -173,7 +173,7 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
         db.custody_range(head.parse()?, stream, 0, data.len())?,
         data
     );
-    run(
+    let exported = run(
         "a.sqlite",
         &[
             "export",
@@ -184,9 +184,11 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
         ],
     )?;
     assert_eq!(
-        run("b.sqlite", &["import", "proof.json", "--member-head", head])?,
-        serde_json::to_value(stream)?
+        exported,
+        serde_json::json!({"head": head, "members": [stream]})
     );
+    let imported = run("b.sqlite", &["import", "proof.json", "--member-head", head])?;
+    assert_eq!(imported["members"], exported["members"]);
     let b = Archive::open_for_read(dir.path().join("b.sqlite"))?;
     let block = h.delta[0].id.to_string();
     let stream_id = stream.to_string();
@@ -203,7 +205,8 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
         ],
     )?;
     let imported = run("b.sqlite", &["import", "group.json", "--member-head", head])?;
-    assert_eq!(imported, exported["members"]);
+    assert_eq!(imported["members"], exported["members"]);
+    assert_eq!(imported["trust_basis"], "pinned-member-proof");
     let origin = Archive::open(dir.path().join("a.sqlite"))?;
     origin.custody_share(head.parse()?, true)?;
     let pull = run(
@@ -239,6 +242,8 @@ fn bounded_discovery_matches_the_materialized_inventory_at_every_cursor() -> Res
     }
     let snapshot = db.snapshot("page comparison", Default::default())?;
     let mut cursor = None;
+    let mut records_examined = 0;
+    let mut pages = 0;
     loop {
         let full = db.discover(&snapshot, None, Some("point page"), None, "read", 7, cursor)?;
         let page = db.discover_head(
@@ -251,10 +256,21 @@ fn bounded_discovery_matches_the_materialized_inventory_at_every_cursor() -> Res
             cursor,
         )?;
         assert_eq!(serde_json::to_value(&full)?, serde_json::to_value(&page)?);
+        assert_eq!(page.examined, page.ids.len());
+        records_examined += page.examined;
+        pages += 1;
         cursor = page.after;
         if cursor.is_none() {
             break;
         }
+    }
+    assert_eq!((records_examined, pages), (80, 12));
+    for cursor in [
+        snapshot.objects.iter().copied().rfind(|id| id.is_record()),
+        Some(public),
+    ] {
+        let page = db.discover_head(snapshot.id()?, None, None, None, "read", 1, cursor)?;
+        assert_eq!((page.examined, page.after), (0, None));
     }
     Ok(())
 }

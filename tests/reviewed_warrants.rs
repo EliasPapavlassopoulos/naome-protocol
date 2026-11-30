@@ -268,8 +268,8 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
     let reader_dir = tempfile::tempdir()?;
     let mut reader = Archive::open(reader_dir.path().join("trial.sqlite"))?;
     let original_head = db.head(initial)?;
-    reader.import(&db.export(&original_head, "read")?)?;
-    reader.import(&db.export(&amended, "read")?)?;
+    reader.import_trusted_bundle(&db.export(&original_head, "read")?)?;
+    reader.import_trusted_bundle(&db.export(&amended, "read")?)?;
     assert_eq!(
         reader.resolve_head(initial, register, "read")?,
         b"date,event\n1 June,bridge opened\n"
@@ -351,9 +351,9 @@ fn only_admitted_profiles_complete_signed_criteria_and_matching_sources_can_supp
     let denied = |result: naome_protocol::evaluation::Receipt, reason: &str| {
         assert_eq!(result.result, Some(Standing::Unresolved));
         assert!(
-            result.obligations.iter().any(|s| s.contains(reason)),
+            result.obligations().iter().any(|s| s.contains(reason)),
             "{:?}",
-            result.obligations
+            result.obligations()
         );
     };
     let alien = profile(&db, "pro", json!({"dating":"Different edition criteria."}))?;
@@ -619,7 +619,7 @@ fn check_interpretations_after_exchange(
     ] {
         let peer = tempfile::tempdir()?;
         let mut recipient = Archive::open(peer.path().join("trial.sqlite"))?;
-        recipient.import(&db.export(head, "read")?)?;
+        recipient.import_trusted_bundle(&db.export(head, "read")?)?;
         assert_eq!(
             recipient.read(head, second_review, "read").is_ok(),
             args.contains(&full)
@@ -669,6 +669,255 @@ fn check_interpretations_after_exchange(
         }
         assert!(recipient.replay_local_assessment(id)?.matches);
     }
+    Ok(())
+}
+
+#[test]
+fn reassessment_keeps_an_unexamined_review_open_across_partial_snapshots() -> Result<()> {
+    let db = Archive::memory()?;
+    let ledger = db.blob(b"entry", Id::blob(PUBLIC))?;
+    let profile = profile(&db, "pro", json!({"dating":"Check the date"}))?;
+    let policy = policy(&db, &[profile], ledger)?;
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"historical-attribution"}),
+        vec![],
+    )?;
+    let arg = argument(&db, claim, profile, &[])?;
+    let mut q = query(claim, policy, &[arg])?;
+    q.budget = 32;
+    let head = db.snapshot_id("initial", Default::default())?;
+    let (mut previous, receipt) = db.assess_and_deposit(head, &q)?;
+    assert!(receipt.horizon_complete);
+    let task = receipt
+        .open_tasks
+        .iter()
+        .find(|task| task.key.code == "review-criterion")
+        .unwrap();
+    for i in 0..q.budget {
+        record(&db, Kind::Occurrence, json!({"number":i}), vec![])?;
+    }
+    for _ in 0..2 {
+        let larger = db.snapshot_id("expanded", Default::default())?;
+        let next = db.reassess(larger, previous, &[], None)?;
+        assert!(!next.receipt.horizon_complete);
+        assert!(next.receipt.unscanned_records_from.is_some());
+        assert!(next.receipt.argument_evidence.is_empty());
+        assert!(!next.receipt.open_tasks.contains(task));
+        assert!(next.carried_open_tasks.contains(task));
+        assert!(!next.cleared_open_tasks.contains(task));
+        assert!(!next.new_open_tasks.contains(task));
+        let replay = db.replay_local_assessment(next.id)?;
+        assert!(replay.matches);
+        assert_eq!(replay.assessment_scope.reassessed_from, Some(previous));
+        assert!(!replay.replayed.open_tasks.contains(task));
+        assert_eq!(replay.carried_open_tasks, next.carried_open_tasks);
+        previous = next.id;
+    }
+    Ok(())
+}
+
+#[test]
+fn reassessment_keeps_a_check_open_when_a_notice_blocks_its_argument() -> Result<()> {
+    let db = Archive::memory()?;
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"historical-attribution"}),
+        vec![],
+    )?;
+    let issuer = hex::encode(fixture_key(10).verifying_key().to_bytes());
+    let policy = put(
+        &db,
+        Kind::Policy,
+        "recipient",
+        "research-policy",
+        json!({
+            "acquisition_basis":"admitted-custody",
+            "keys":{"archivist":[issuer],"notice":[issuer]},
+            "rules":{"dating":{"predicate":"historical-attribution","polarity":"pro","role":"archivist",
+                               "scientific":["date"],"required":["date"],"exemptions":{}}}
+        }),
+        vec![],
+    )?;
+    let arg = record(
+        &db,
+        Kind::Argument,
+        json!({"method":"signed-tests","rule":"dating"}),
+        vec![link("claim", claim)],
+    )?;
+    let head = db.snapshot_id("before challenge", Default::default())?;
+    let (previous, receipt) = db.assess_and_deposit(head, &query(claim, policy, &[arg])?)?;
+    let task = receipt
+        .open_tasks
+        .iter()
+        .find(|task| task.key.criterion.as_deref() == Some("date"))
+        .expect("missing required date check");
+    assert_eq!(task.key.argument, Some(arg));
+
+    let notice = record(
+        &db,
+        Kind::Notice,
+        json!({"action":"challenge","reason":"The warrant is disputed."}),
+        vec![link("target", arg)],
+    )?;
+    sign(&db, notice, SCOPE, "notice", 10)?;
+    let later = db.snapshot_id("after challenge", [head].into())?;
+    let next = db.reassess(later, previous, &[], None)?;
+    assert!(next.receipt.horizon_complete && next.receipt.frontier.is_empty());
+    assert!(next.receipt.applicable_notices.contains(&notice));
+    assert!(!next.cleared_open_tasks.contains(task));
+    assert!(!next.receipt.open_tasks.contains(task));
+    assert!(next.carried_open_tasks.contains(task));
+    assert!(db.replay_local_assessment(next.id)?.matches);
+    Ok(())
+}
+
+#[test]
+fn reassessment_closes_only_the_resolved_review_condition_and_rejects_obsolete_receipts()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Archive::open(root.path().join("trial.sqlite"))?;
+    let public = Id::blob(PUBLIC);
+    let ledger = db.blob(
+        b"register entry",
+        Id::blob(naome_protocol::profile::READ_ONLY),
+    )?;
+    let first = db.blob(b"calendar A", public)?;
+    let second = db.blob(b"calendar B", public)?;
+    let profile = put(
+        &db,
+        Kind::Profile,
+        "date conventions",
+        "reviewed-alternatives",
+        json!({"predicate":"historical-attribution","reviewer_role":"archivist","criteria":{"dating":"Verify the opening date."}}),
+        vec![alternative(first, "pro"), alternative(second, "pro")],
+    )?;
+    let policy = policy(&db, &[profile], ledger)?;
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"historical-attribution"}),
+        vec![],
+    )?;
+    let unsigned = |condition| -> Result<Id> {
+        let mut doc = review(
+            claim,
+            profile,
+            ledger,
+            "entry",
+            "A date is present.",
+            "The calendar matches.",
+        )?;
+        doc.inputs.push(link("condition", condition));
+        db.document(&doc, public)
+    };
+    let (first_review, second_review) = (unsigned(first)?, unsigned(second)?);
+    let arg = argument(&db, claim, profile, &[first_review, second_review])?;
+    let original = db.snapshot_id("unsigned readings", Default::default())?;
+    let assessed = assess_cli(root.path(), original, &query(claim, policy, &[arg])?, false)?;
+    let current: Id = serde_json::from_value(assessed["id"].clone())?;
+    let open = assessed["receipt"]["open_tasks"].as_array().unwrap();
+    let reviews: Vec<_> = open
+        .iter()
+        .filter(|task| task["key"]["criterion"] == "dating")
+        .collect();
+    assert_eq!(reviews.len(), 2);
+    assert_eq!(reviews[0]["message"], reviews[1]["message"]);
+    assert_ne!(
+        reviews[0]["key"]["condition"],
+        reviews[1]["key"]["condition"]
+    );
+    let view = db.snapshot("written assessment", [original].into())?;
+    let mut previous = db.read(&view, current, "read")?;
+    let public_copy = db.document(&previous, public)?;
+    assert_ne!(public_copy, current);
+    previous
+        .fields
+        .get_mut("original_transcript")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("open_tasks");
+    let legacy = db.document(&previous, public)?;
+    sign(&db, first_review, SCOPE, "archivist", 10)?;
+    let after = db
+        .snapshot_id("first signature", [view.id()?].into())?
+        .to_string();
+    assert!(
+        cli(
+            root.path(),
+            &["replay", &legacy.to_string(), "--head", &after]
+        )
+        .is_err()
+    );
+    let status = cli(
+        root.path(),
+        &["replay", &public_copy.to_string(), "--head", &after],
+    )?;
+    assert_eq!(status["matches"], false);
+    assert!(
+        cli(
+            root.path(),
+            &[
+                "replay",
+                &public_copy.to_string(),
+                "--head",
+                &after,
+                "--require-match"
+            ]
+        )
+        .is_err()
+    );
+    assert!(
+        cli(
+            root.path(),
+            &["reassess", &legacy.to_string(), "--head", &after]
+        )
+        .is_err()
+    );
+    assert_eq!(
+        cli(
+            root.path(),
+            &[
+                "replay",
+                &current.to_string(),
+                "--head",
+                &after,
+                "--require-match"
+            ]
+        )?["matches"],
+        true
+    );
+    let updated = cli(
+        root.path(),
+        &["reassess", &current.to_string(), "--head", &after],
+    )?;
+    assert!(updated.get("new_obligations").is_none());
+    assert!(updated.get("cleared_obligations").is_none());
+    let cleared = updated["cleared_open_tasks"].as_array().unwrap();
+    assert!(
+        cleared
+            .iter()
+            .any(|task| task["key"]["condition"] == json!(first))
+    );
+    assert!(
+        cleared
+            .iter()
+            .all(|task| task["key"]["condition"] != json!(second))
+    );
+    let remaining = updated["receipt"]["open_tasks"].as_array().unwrap();
+    assert!(
+        remaining
+            .iter()
+            .any(|task| task["key"]["condition"] == json!(second))
+    );
+    assert!(
+        remaining
+            .iter()
+            .all(|task| task["key"]["condition"] != json!(first))
+    );
     Ok(())
 }
 
@@ -730,7 +979,7 @@ fn a_review_is_valid_only_for_its_signed_case_and_declared_polarity() -> Result<
         );
         assert!(
             unsigned
-                .obligations
+                .obligations()
                 .iter()
                 .any(|s| s.contains("no admissible archivist signature"))
         );
@@ -767,7 +1016,7 @@ fn a_review_is_valid_only_for_its_signed_case_and_declared_polarity() -> Result<
                 assert_eq!(rejected.result, Some(Unresolved));
                 assert_eq!(rejected.argument_evidence[0].conditional_result, None);
                 assert!(rejected.branches.is_empty());
-                assert!(rejected.obligations.iter().any(|s| s.contains(
+                assert!(rejected.obligations().iter().any(|s| s.contains(
                     if condition == Some(first) {
                         "duplicate criterion review"
                     } else {
@@ -1249,19 +1498,19 @@ fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence(
             )?;
             let later = db.snapshot("historical review shared", [head.id()?].into())?;
             let mut peer = Archive::memory()?;
-            peer.import(&db.export(&later, "read")?)?;
+            peer.import_trusted_bundle(&db.export(&later, "read")?)?;
             assert!(!peer.replay_assessment(&later, signed)?.matches);
             let received = assess(&peer, &later, &query(claim, policy, &[forwarded])?)?;
             assert_eq!(received.result, Some(Standing::Unresolved));
             assert!(
                 received
-                    .obligations
+                    .obligations()
                     .iter()
                     .any(|s| s.contains("source witness"))
             );
         }
         let mut peer = Archive::memory()?;
-        peer.import(&db.export(&cut, "read")?)?;
+        peer.import_trusted_bundle(&db.export(&cut, "read")?)?;
         assert_eq!(peer.assess_and_deposit(cut.id()?, &q)?, (receipt, r));
     }
     Ok(())

@@ -14,7 +14,7 @@ fn assess_on_both(
     query: &Query,
 ) -> Result<(Archive, Id, Receipt)> {
     let mut peer = Archive::memory()?;
-    let imported = peer.import(&sender.export(head, "read")?)?;
+    let imported = peer.import_trusted_bundle(&sender.export(head, "read")?)?;
     let (receipt, result) = sender.assess_and_deposit(head.id()?, query)?;
     assert!(result.horizon_complete && result.frontier.is_empty());
     let (peer_id, peer_result) = peer.assess_and_deposit(imported, query)?;
@@ -249,7 +249,7 @@ fn observing_nights_are_valued_for_the_registered_objective() -> Result<()> {
         (Some(spectroscopy), imaging, spectroscopy, false),
         (Some(spectroscopy), spectroscopy, imaging, false),
         (Some(spectroscopy), imaging, imaging, false),
-        (None, imaging, imaging, true),
+        (None, imaging, imaging, false),
     ] {
         let db = Archive::memory()?;
         let record = |kind, fields, links| put(&db, kind, "observatory", "campaign", fields, links);
@@ -274,7 +274,12 @@ fn observing_nights_are_valued_for_the_registered_objective() -> Result<()> {
         };
         let head = db.snapshot("telescope time", Default::default())?;
         let mut peer = Archive::memory()?;
-        let imported = peer.import(&db.export(&head, "read")?)?;
+        let imported = peer.import_trusted_bundle(&db.export(&head, "read")?)?;
+        if registered.is_none() {
+            assert!(db.select(&head, &request).is_err());
+            assert!(peer.select(&peer.head(imported)?, &request).is_err());
+            continue;
+        }
         let decision = db.select(&head, &request)?;
         assert_eq!(peer.select(&peer.head(imported)?, &request)?, decision);
         let published = peer.snapshot("selected", [imported].into())?;

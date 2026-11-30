@@ -1,8 +1,10 @@
 //! A finite-set proof, a counterexample to its generalization, and a withdrawn derivation.
-use super::{put, query, sign};
+use super::{put, query, sign, withdrawal_tasks};
 use crate::{
-    conformance::{Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
-    evaluation::Status,
+    conformance::{
+        AdjudicatedCase, Cases, ExpectedArgument, RequiredCheck, SuiteKey, add_adjudicated_packet,
+    },
+    evaluation::{OpenTaskKey, Standing, Status, WarrantBasis},
     profile::{Kind, RESEARCH_POLICY, link},
     store::Archive,
 };
@@ -62,22 +64,43 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
     let proved = db.snapshot("Published proof", Default::default())?;
     add_adjudicated_packet(
         dir,
+        "mathematics",
         "finite-set-proof",
         &db,
         &proved,
         [
-            (
-                "restricted-theorem",
-                &theorem,
-                "supported",
-                vec![proof_check],
-            ),
-            (
-                "domain-extension",
-                &coverage,
-                "refuted",
-                vec![coverage_check()],
-            ),
+            AdjudicatedCase {
+                name: "restricted-theorem",
+                query: &theorem,
+                verdict: "supported",
+                checks: vec![proof_check],
+                tasks: vec![],
+                arguments: vec![
+                    ExpectedArgument::new(
+                        argument,
+                        "least-zero",
+                        WarrantBasis::Computed,
+                        Some(Standing::Supported),
+                    )
+                    .with_sources(argument, [proof]),
+                ],
+            },
+            AdjudicatedCase {
+                name: "domain-extension",
+                query: &coverage,
+                verdict: "refuted",
+                checks: vec![coverage_check()],
+                tasks: vec![],
+                arguments: vec![
+                    ExpectedArgument::new(
+                        counterexample,
+                        "domain-inclusion",
+                        WarrantBasis::Computed,
+                        Some(Standing::Refuted),
+                    )
+                    .with_sources(counterexample, [restricted]),
+                ],
+            },
         ],
         (cases, key),
     )?;
@@ -91,27 +114,49 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
     let revised = db.snapshot("Derivation withdrawn", [proved.id()?].into())?;
     add_adjudicated_packet(
         dir,
+        "mathematics",
         "finite-set-proof-revised",
         &db,
         &revised,
         [
-            (
-                "restricted-theorem",
-                &theorem,
-                "unresolved",
-                vec![RequiredCheck::new(
+            AdjudicatedCase {
+                name: "restricted-theorem",
+                query: &theorem,
+                verdict: "unresolved",
+                checks: vec![RequiredCheck::new(
                     argument,
                     "scoped notice",
                     Status::Pass,
                     vec![withdrawal],
                 )],
-            ),
-            (
-                "domain-extension",
-                &coverage,
-                "refuted",
-                vec![coverage_check()],
-            ),
+                tasks: {
+                    let mut tasks = withdrawal_tasks(argument, withdrawal);
+                    tasks.push(OpenTaskKey::new("establish-warrant", None, &[]));
+                    tasks
+                },
+                arguments: vec![ExpectedArgument::new(
+                    argument,
+                    "least-zero",
+                    WarrantBasis::Computed,
+                    Some(Standing::Unresolved),
+                )],
+            },
+            AdjudicatedCase {
+                name: "domain-extension",
+                query: &coverage,
+                verdict: "refuted",
+                checks: vec![coverage_check()],
+                tasks: vec![],
+                arguments: vec![
+                    ExpectedArgument::new(
+                        counterexample,
+                        "domain-inclusion",
+                        WarrantBasis::Computed,
+                        Some(Standing::Refuted),
+                    )
+                    .with_sources(counterexample, [restricted]),
+                ],
+            },
         ],
         (cases, key),
     )

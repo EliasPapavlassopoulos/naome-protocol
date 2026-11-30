@@ -27,21 +27,25 @@ PUBLISHED_SELECTORS = {
 def transfer_paged(run, head, prefix, receiver, *, sender=None, limit=16):
     origin = ["--db", sender] if sender else []
     receive = ["--db", receiver, "import"]
-    pin = ["--paged", "--expected-head", head]
+    pin = ["--expected-head", head]
     cursor = None
     for index in range(64):
         page = f"{prefix}-{index}.json"
         after = ["--after", cursor] if cursor else []
-        sent = run(*origin, "export", head, page, "--paged", "--limit", str(limit), *after)
+        sent = run(*origin, "export", head, page, "--limit", str(limit), *after)
         accepted = run(*receive, page, *pin)
-        if accepted != sent:
+        checkpoint = accepted.pop("checkpoint")
+        if checkpoint != run("--db", receiver, "import-status", head)["checkpoint"]:
+            raise ValueError("import did not return the committed receiver checkpoint")
+        if accepted.pop("trust_basis") != "pinned-custody" or accepted != sent:
             raise ValueError("receiver acknowledged a different exchange range")
         if index == 1:
             retry = run(*receive, f"{prefix}-0.json", *pin)
-            if (retry["complete"], retry["continuation"]) != (accepted["complete"], accepted["continuation"]):
+            if (retry["checkpoint"] != checkpoint or retry["complete"] != accepted["complete"]
+                    or retry["continuation"] != accepted["continuation"]):
                 raise ValueError("repeated delivery changed the exchange checkpoint")
         if accepted["complete"]:
-            return
+            return checkpoint
         cursor = accepted["continuation"]
     raise ValueError("paged transfer never completed")
 
@@ -112,13 +116,18 @@ def verify(nao, directory, version):
     (directory / "Messung µ.txt").write_bytes(reading)
     object_id = run("blob", "Messung µ.txt")
     head = run("snapshot", "release smoke", "--root", object_id)
-    for mode, options in [("json", []), ("stream", ["--stream"]), ("paged", ["--paged"])]:
+    for mode, export_options, import_options, trust in [
+        ("paged", [], ["--expected-head", head], "pinned-custody"),
+        ("json", ["--trusted-bundle"], ["--trust-sender"], "sender-supplied-blob-access"),
+        ("stream", ["--stream"], ["--stream", "--trust-sender"], "sender-supplied-blob-access"),
+    ]:
         exchange = f"exchange.{mode}"
         receiver = f"{mode} receiver.sqlite"
         resolved = f"{mode} reading.txt"
-        run("export", head, exchange, *options)
-        pin = ["--expected-head", head] if mode == "paged" else []
-        run("--db", receiver, "import", exchange, *options, *pin)
+        run("export", head, exchange, *export_options)
+        imported = run("--db", receiver, "import", exchange, *import_options)
+        if imported["head"] != head or imported["trust_basis"] != trust:
+            raise ValueError(f"{mode} import reported the wrong head or trust basis")
         invoke("--db", receiver, "resolve", head, object_id, resolved, check=True)
         if (directory / resolved).read_bytes() != reading:
             raise ValueError(f"{mode} exchange changed the payload")
@@ -126,7 +135,9 @@ def verify(nao, directory, version):
     retired = run("blob", "README.md")
     transfer_head = run("snapshot", "paged release qualification", "--root", object_id, "--root", retired)
     invoke("withdraw", retired, check=True)
-    transfer_paged(run, transfer_head, "transfer", "continued receiver.sqlite", limit=1)
+    checkpoint = transfer_paged(run, transfer_head, "transfer", "continued receiver.sqlite", limit=1)
+    if checkpoint["omitted"] != 1 or checkpoint["staged_bytes"] != 0:
+        raise ValueError("completed transfer did not account for the withdrawn object")
     invoke("--db", "continued receiver.sqlite", "resolve", transfer_head, object_id,
            "continued-reading.txt", check=True)
     if (directory / "continued-reading.txt").read_bytes() != reading:

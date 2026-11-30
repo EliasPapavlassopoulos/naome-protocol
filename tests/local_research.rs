@@ -2,7 +2,7 @@
 
 use anyhow::{Result, ensure};
 use naome_protocol::{
-    evaluation::{assess, default_byte_limit, deposit_receipt},
+    evaluation::{QuestionCoverageReason, ReadStatus, assess, default_byte_limit, deposit_receipt},
     fixture,
     profile::{Document, Kind, PUBLIC, READ_ONLY, link},
     store::Archive,
@@ -22,6 +22,21 @@ fn invoke(archive: &Path, cwd: &Path, args: &[&str]) -> Result<Output> {
         .env_remove("NAOME_SEARCH_MODEL")
         .args(args)
         .output()?)
+}
+
+fn invoke_stdin(archive: &Path, cwd: &Path, args: &[&str], data: &[u8]) -> Result<Output> {
+    use std::{io::Write, process::Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nao"))
+        .current_dir(cwd)
+        .env("NAO_ARCHIVE", archive)
+        .env_remove("NAOME_SEARCH_MODEL")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(data)?;
+    Ok(child.wait_with_output()?)
 }
 
 fn run(archive: &Path, cwd: &Path, args: &[&str]) -> Result<Value> {
@@ -201,20 +216,31 @@ fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> 
     let mut supplied = 0;
     for index in 0..16 {
         let file = format!("part-{index}.json");
-        let mut export = vec!["export", &head, &file, "--paged", "--limit", "8"];
+        let mut export = vec!["export", &head, &file, "--limit", "8"];
         if let Some(cursor) = &cursor {
             export.extend(["--after", identifier(cursor)]);
         }
         let sent = run(&sender, root, &export)?;
         if index == 0 {
-            let unpinned = invoke(&receiver, root, &["import", &file, "--paged"])?;
+            for args in [
+                vec!["export", &head, "obsolete.json", "--paged"],
+                vec!["import", &file, "--expected-head", &head, "--paged"],
+            ] {
+                let obsolete = invoke(&receiver, root, &args)?;
+                assert!(!obsolete.status.success());
+                assert!(
+                    String::from_utf8_lossy(&obsolete.stderr)
+                        .contains("unexpected argument '--paged'")
+                );
+            }
+            let unpinned = invoke(&receiver, root, &["import", &file])?;
             assert!(!unpinned.status.success());
             assert!(String::from_utf8_lossy(&unpinned.stderr).contains("--expected-head"));
             let wrong = Id::blob(b"another snapshot").to_string();
             let substituted = invoke(
                 &receiver,
                 root,
-                &["import", &file, "--paged", "--expected-head", &wrong],
+                &["import", &file, "--expected-head", &wrong],
             )?;
             assert!(!substituted.status.success());
             assert!(!receiver.exists());
@@ -222,23 +248,30 @@ fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> 
         let received = run(
             &receiver,
             root,
-            &["import", &file, "--paged", "--expected-head", &head],
+            &["import", &file, "--expected-head", &head],
         )?;
-        assert_eq!(sent, received);
+        assert_eq!(received["trust_basis"], "pinned-custody");
+        for key in ["head", "continuation", "complete", "packets"] {
+            assert_eq!(sent[key], received[key]);
+        }
         if index == 1 {
             let resumed = run(
                 &receiver,
                 root,
-                &["import", "part-0.json", "--paged", "--expected-head", &head],
+                &["import", "part-0.json", "--expected-head", &head],
             )?;
             assert_eq!(resumed["continuation"], received["continuation"]);
+            assert_eq!(resumed["checkpoint"], received["checkpoint"]);
         }
         supplied += received["packets"].as_u64().unwrap();
         let before = fs::read(&receiver)?;
         let status = run(&receiver, root, &["import-status", &head])?;
         assert_eq!(fs::read(&receiver)?, before);
         assert_eq!(status["head"], head);
-        let checkpoint = &status["sessions"][0];
+        assert!(status.get("sessions").is_none());
+        let checkpoint = &status["checkpoint"];
+        assert_eq!(received.get("checkpoint"), Some(checkpoint));
+        assert!(sent.get("checkpoint").is_none());
 
         assert_eq!(checkpoint["examined"], supplied);
         assert_eq!(checkpoint["supplied"], supplied);
@@ -339,6 +372,13 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
         &["assess", identifier(&first), "query.json"],
     )?;
     let receipt = identifier(&assessment["id"]);
+    assert_eq!(
+        assessment["assessment_scope"],
+        json!({
+            "evidence_head":first,"target":claim,"policy":policy,"selected_arguments":[argument],
+            "freshness_at":null,"reassessed_from":null
+        })
+    );
     let before = fs::read(&archive)?;
     assert_eq!(run(&archive, root, &["replay", receipt])?["matches"], true);
     assert!(
@@ -357,6 +397,7 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
     let overview = run(&archive, root, &question_args)?;
     assert_eq!(overview["head"], head);
     assert_eq!(overview["limited_coverage"], false);
+    assert_eq!(overview["coverage_reasons"], json!([]));
     let records = overview["records"].as_array().unwrap();
     let record = |id: &Value| records.iter().find(|record| &record["id"] == id);
     assert_eq!(
@@ -367,7 +408,12 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
         record(&linked["occurrence"]).unwrap()["text"],
         "Independent derivation notes"
     );
-    assert!(record(&plain).is_some());
+    assert_eq!(record(&plain).unwrap()["chunk_availability"], "readable");
+    assert_eq!(record(&assessment["id"]).unwrap()["open_tasks"], json!([]));
+    assert_eq!(
+        record(&assessment["id"]).unwrap()["assessment_scope"],
+        assessment["assessment_scope"]
+    );
     assert!(record(&other_question).is_none() && record(&unrelated).is_none());
     let limited = run(
         &archive,
@@ -376,6 +422,12 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
     )?;
     assert_eq!(limited["limited_coverage"], true);
     assert!(limited["unscanned_records_from"].is_null());
+    assert!(
+        limited["coverage_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("candidate_budget"))
+    );
 
     let store = Archive::open(&archive)?;
     for index in 0..128 {
@@ -415,6 +467,250 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
         .success()
     );
     assert_eq!(fs::read(&archive)?, before);
+    let next = run(
+        &archive,
+        root,
+        &["reassess", receipt, "--head", identifier(&head)],
+    )?;
+    let with_next = run(&archive, root, &["snapshot", "--continue"])?;
+    let inspect = |cut: &Value| {
+        run(
+            &archive,
+            root,
+            &["question", identifier(&question), "--head", identifier(cut)],
+        )
+    };
+    for (cut, visible) in [(&head, Value::Null), (&with_next, json!([next["id"]]))] {
+        let view = inspect(cut)?;
+        let rows = view["records"].as_array().unwrap();
+        let original = rows
+            .iter()
+            .find(|row| row["id"] == assessment["id"])
+            .unwrap();
+        assert_eq!(original["visible_reassessments"], visible);
+        if cut == &with_next {
+            let successor = rows.iter().find(|row| row["id"] == next["id"]).unwrap();
+            assert_eq!(successor["assessment_scope"]["reassessed_from"], receipt);
+            assert_eq!(successor["assessment_scope"]["evidence_head"], head);
+        }
+    }
+    let chunk = Id::blob(b"Retained scratch work").to_string();
+    assert!(
+        invoke(&archive, root, &["withdraw", &chunk])?
+            .status
+            .success()
+    );
+    let withdrawn = run(&archive, root, &question_args)?;
+    let descriptor = withdrawn["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["id"] == plain)
+        .unwrap();
+    assert_eq!(descriptor["chunk_availability"], "unavailable");
+    assert_eq!(withdrawn["limited_coverage"], true);
+    assert!(
+        withdrawn["coverage_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("unavailable_input"))
+    );
+    assert!(
+        withdrawn["unavailable_inputs"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(chunk))
+    );
+    Ok(())
+}
+
+#[test]
+fn question_distinguishes_unexamined_file_chunks_from_readable_chunks() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    let archive = root.join("archive.sqlite");
+    fs::write(root.join("samples"), b"ABCDEFGH")?;
+    let descriptor = run(
+        &archive,
+        root,
+        &["capture", "samples", "text/plain", "--chunk-size", "1"],
+    )?;
+    let question = document(
+        root,
+        &archive,
+        json!({
+            "kind":"question", "subject":"samples", "scope":"capture", "fields":{},
+            "inputs":[{"role":"evidence","target":descriptor}]
+        }),
+    )?;
+    let head = run(&archive, root, &["snapshot", "lab"])?;
+    for (budget, availability, limited) in [("3", "unexamined", true), ("100", "readable", false)] {
+        let view = run(
+            &archive,
+            root,
+            &[
+                "question",
+                identifier(&question),
+                "--head",
+                identifier(&head),
+                "--budget",
+                budget,
+            ],
+        )?;
+        let record = view["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == descriptor)
+            .unwrap();
+        assert_eq!(record["chunk_availability"], availability);
+        assert_eq!(view["limited_coverage"], limited);
+        assert_eq!(
+            view["coverage_reasons"],
+            if limited {
+                json!(["dependency_budget"])
+            } else {
+                json!([])
+            }
+        );
+        assert_eq!(view["unavailable_inputs"], json!([]));
+    }
+    Ok(())
+}
+
+#[test]
+fn question_reports_a_known_missing_chunk_after_the_dependency_budget_is_spent() -> Result<()> {
+    let archive = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let first = archive.capture(&b"AM"[..], "text/plain", 1, public)?;
+    let second = archive.capture(&b"BM"[..], "text/plain", 1, public)?;
+    let question = fixture::put(
+        &archive,
+        Kind::Question,
+        "samples",
+        "capture",
+        json!({}),
+        vec![link("evidence", first), link("evidence", second)],
+    )?;
+    let head = archive.snapshot("samples", Default::default())?;
+    let missing = Id::blob(b"M");
+    archive.withdraw(missing)?;
+    // Two descriptors and the two chunks of whichever descriptor sorts first fill the budget.
+    let view = archive.question_view(&head, question, 4)?;
+    assert_eq!(view.unavailable_inputs, [missing].into());
+    for descriptor in [first, second] {
+        let file = view.records.iter().find(|r| r.id == descriptor).unwrap();
+        assert_eq!(file.chunk_availability, Some(ReadStatus::Unavailable));
+    }
+    assert!(
+        view.coverage_reasons
+            .contains(&QuestionCoverageReason::DependencyBudget)
+    );
+    Ok(())
+}
+
+#[test]
+fn question_shows_nonexecution_and_its_scoped_readback_signer() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    let archive = root.join("archive.sqlite");
+    let put = |kind, fields, inputs| {
+        document(
+            root,
+            &archive,
+            json!({
+                "kind":kind, "scope":"session", "subject":"instrument", "fields":fields, "inputs":inputs
+            }),
+        )
+    };
+    let question = put("question", json!({}), json!([]))?;
+    let decision = put(
+        "decision",
+        json!({}),
+        json!([{"role":"question","target":question}]),
+    )?;
+    let occurrence = put(
+        "occurrence",
+        json!({"attempt":"one","execution":"not-executed"}),
+        json!([{"role":"decision","target":decision}]),
+    )?;
+    let unsigned = run(&archive, root, &["snapshot", "operator"])?;
+    let signer = run(&archive, root, &["keygen", "witness.key"])?;
+    let signature = run(
+        &archive,
+        root,
+        &[
+            "sign",
+            identifier(&unsigned),
+            identifier(&occurrence),
+            "witness.key",
+            "readback",
+            "session",
+        ],
+    )?;
+    let signed = run(&archive, root, &["snapshot", "--continue"])?;
+    for head in [&unsigned, &signed] {
+        let view = run(
+            &archive,
+            root,
+            &[
+                "question",
+                identifier(&question),
+                "--head",
+                identifier(head),
+            ],
+        )?;
+        let records = view["records"].as_array().unwrap();
+        let record = records.iter().find(|row| row["id"] == occurrence).unwrap();
+        assert_eq!(record["execution_status"], "not-executed");
+        let expected = (head == &signed).then(|| json!([{"id":signature,"signer":signer,"signature_valid":true,"signer_trusted":null}]));
+        assert_eq!(record.get("readback_attestations"), expected.as_ref());
+        let attestation = records.iter().find(|row| row["id"] == signature);
+        assert_eq!(
+            attestation.map(|row| &row["subject"]),
+            (head == &signed).then_some(&signer)
+        );
+    }
+    let other = run(&archive, root, &["keygen", "another.key"])?;
+    for (trusted, expected) in [(&signer, true), (&other, false)] {
+        let view = run(
+            &archive,
+            root,
+            &[
+                "question",
+                identifier(&question),
+                "--head",
+                identifier(&signed),
+                "--trusted-readback-key",
+                identifier(trusted),
+            ],
+        )?;
+        let row = view["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == occurrence)
+            .unwrap();
+        assert_eq!(row["readback_attestations"][0]["signer_trusted"], expected);
+        assert_eq!(row["readback_attestations"][0]["signature_valid"], true);
+        assert_eq!(row["execution_status"], "not-executed");
+    }
+    assert_eq!(
+        run(
+            &archive,
+            root,
+            &[
+                "verify",
+                identifier(&signed),
+                identifier(&signature),
+                identifier(&occurrence),
+                "readback",
+                "session",
+                identifier(&signer)
+            ]
+        )?,
+        "pass"
+    );
     Ok(())
 }
 
@@ -503,11 +799,20 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
     assert_eq!(replay["matches"], true);
     assert_eq!(replay["head"], json!(case.s0));
     assert_eq!(replay["replayed"]["result"], "supported");
+    assert_eq!(replay["verification"], "historical-replay-only");
+    assert_eq!(replay["assessment_scope"]["evidence_head"], json!(case.s0));
+    assert_eq!(
+        replay["assessment_scope"]["selected_arguments"],
+        json!(case.queries[2].arguments)
+    );
+    assert_eq!(replay["assessment_scope"]["reassessed_from"], Value::Null);
     assert_eq!(fs::read(&path)?, before);
 
     let changed = run(&path, root, &["reassess", &receipt, "--head", &corrected])?;
     assert_eq!(changed["previous_standing"], "supported");
     assert_eq!(changed["receipt"]["result"], "refuted");
+    assert_eq!(changed["assessment_scope"]["evidence_head"], corrected);
+    assert_eq!(changed["assessment_scope"]["reassessed_from"], receipt);
     assert_eq!(changed["head"], corrected);
     assert_ne!(changed["id"], receipt);
     assert_eq!(
@@ -554,6 +859,12 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
     );
 
     let original = run(&path, root, &["show", identifier(&head), &receipt])?;
+    let mut obsolete = original.clone();
+    obsolete["fields"]["original_transcript"]["obligations"] = json!([]);
+    let obsolete = document(root, &path, obsolete)?;
+    let rejected = invoke(&path, root, &["replay", identifier(&obsolete)])?;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("obligations"));
     let mut comparisons = original["fields"]["original_query"].clone();
     comparisons["previous_receipts"] = json!([receipt]);
     fs::write(
@@ -717,7 +1028,7 @@ fn assessment_charges_the_scan_and_grant_reads_to_one_byte_limit_on_both_peers()
     let permissions = record_bytes(&graph.visited)? + PUBLIC.len();
     let exact = scan + permissions;
     let mut receiver = Archive::memory()?;
-    receiver.import(&sender.export(&published, "read")?)?;
+    receiver.import_trusted_bundle(&sender.export(&published, "read")?)?;
     let mut receipts = std::collections::BTreeSet::new();
     for peer in [&sender, &receiver] {
         let evidence = peer.head(trial.s0)?;
@@ -783,7 +1094,14 @@ fn failed_assess_leaves_no_pending_manifest_and_can_be_retried() -> Result<()> {
     query.required_notices.pop();
     fs::write(root.join("query.json"), serde_json::to_vec(&query)?)?;
     let receipt = run(&path, root, &["assess", &head, "query.json"])?;
-    assert_eq!(run(&path, root, &["assess", &head, "query.json"])?, receipt);
+    let piped = invoke_stdin(
+        &path,
+        root,
+        &["assess", &head, "-"],
+        &serde_json::to_vec(&query)?,
+    )?;
+    assert!(piped.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&piped.stdout)?, receipt);
     assert_eq!(
         run(
             &path,
@@ -1252,7 +1570,16 @@ fn put_respects_explicit_profile_for_identical_observation_fields() -> Result<()
     )?;
     let recipient = root.join("recipient.sqlite");
     assert_eq!(
-        run(&recipient, root, &["import", "observations.json"])?,
+        run(
+            &recipient,
+            root,
+            &[
+                "import",
+                "observations.json",
+                "--expected-head",
+                identifier(&head)
+            ]
+        )?["head"],
         head
     );
     for (id, profile) in [(&research, general), (&paired, measurement)] {
@@ -1303,16 +1630,453 @@ fn put_rejects_duplicate_keys_before_deposit_including_inside_arrays() -> Result
         write(fields)?;
         let output = invoke(&db, root, &["put", "doc.json"])?;
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("duplicate key \"threshold\""));
+        let piped = invoke_stdin(&db, root, &["put", "-"], &fs::read(root.join("doc.json"))?)?;
+        assert!(!piped.status.success());
+        let report: Value = serde_json::from_slice(&piped.stderr)?;
+        assert_eq!(piped.stderr, output.stderr);
+        assert_eq!(report["code"], "invalid_json");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("duplicate key \"threshold\"")
+        );
         assert!(!db.exists());
     }
     write(r#"{"é":[{"threshold":1},{"threshold":2}],"e\u0301":null}"#)?;
     let id = run(&db, root, &["put", "doc.json"])?;
+    let piped = invoke_stdin(&db, root, &["put", "-"], &fs::read(root.join("doc.json"))?)?;
+    assert!(piped.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&piped.stdout)?, id);
     let head = run(&db, root, &["snapshot", "edition"])?;
     let read = run(&db, root, &["show", identifier(&head), identifier(&id)])?;
     assert_eq!(
         read["fields"],
         json!({"é":[{"threshold":1},{"threshold":2}],"e\u{301}":null})
     );
+    Ok(())
+}
+
+#[test]
+fn json_import_accepts_only_manifests_the_archive_can_reopen() -> Result<()> {
+    use naome_protocol::store::Manifest;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let path = root.join("recipient.db");
+    let bytes = include_bytes!("../spec/examples/exchange.json");
+    let mut bundle: Value = serde_json::from_slice(bytes)?;
+    let mut manifest: Manifest = serde_json::from_value(bundle["snapshot"].clone())?;
+    manifest.source.clear();
+    bundle["head"] = json!(manifest.id()?);
+    bundle["snapshot"] = json!(manifest);
+    fs::write(root.join("transfer.json"), serde_json::to_vec(&bundle)?)?;
+    let untrusted = invoke(&path, root, &["import", "transfer.json"])?;
+    assert!(!untrusted.status.success() && !path.exists());
+    assert!(String::from_utf8_lossy(&untrusted.stderr).contains("--expected-head"));
+    let refused = invoke(&path, root, &["import", "transfer.json", "--trust-sender"])?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("invalid snapshot commitment"));
+    let payload = identifier(&bundle["packets"][1]["id"]);
+    let db = rusqlite::Connection::open(&path)?;
+    let admitted: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM objects WHERE id=?)",
+        [payload],
+        |row| row.get(0),
+    )?;
+    assert!(!admitted);
+
+    fs::write(root.join("transfer.json"), bytes)?;
+    let accepted = run(&path, root, &["import", "transfer.json", "--trust-sender"])?;
+    assert_eq!(accepted["trust_basis"], "sender-supplied-blob-access");
+    let reader = Archive::open_for_read(path)?;
+    assert_eq!(
+        reader.head(identifier(&accepted["head"]).parse()?)?.source,
+        serde_json::from_slice::<Value>(bytes)?["snapshot"]["source"]
+            .as_str()
+            .unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn paged_import_quota_and_cancel_survive_reopen_and_protect_shared_bytes() -> Result<()> {
+    use std::collections::BTreeMap;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let path = root.join("recipient.db");
+    let source = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let mut data = BTreeMap::new();
+    for n in 0..6u8 {
+        let bytes = vec![n; 1024];
+        data.insert(source.blob(&bytes, public)?, bytes);
+    }
+    let ids: Vec<_> = data.keys().copied().collect();
+    let first = source.seal_members(
+        "first",
+        Default::default(),
+        [public, ids[0], ids[1], ids[2], ids[5]].into(),
+    )?;
+    let second = source.seal_members(
+        "second",
+        Default::default(),
+        [public, ids[0], ids[3], ids[5]].into(),
+    )?;
+    let write_pages = |cut: &naome_protocol::store::Snapshot, name: &str| -> Result<String> {
+        let head = cut.id()?;
+        let start = source.export_exchange_page(head, None, cut.objects.len() - 1)?;
+        let end = source.export_exchange_page(head, start.progress().continuation, 16)?;
+        assert!(!start.progress().complete);
+        assert!(end.progress().complete);
+        fs::write(
+            root.join(format!("{name}-start")),
+            serde_json::to_vec(&start)?,
+        )?;
+        fs::write(root.join(format!("{name}-end")), serde_json::to_vec(&end)?)?;
+        Ok(head.to_string())
+    };
+    let a = write_pages(&first, "first")?;
+    let b = write_pages(&second, "second")?;
+    let status = |head: &str| run(&path, root, &["import-status", head]);
+    let import = |head: &str, file: &str, limit: Option<&str>| {
+        let mut args = vec!["import", file, "--expected-head", head];
+        if let Some(limit) = limit {
+            args.extend(["--max-staged-bytes", limit]);
+        }
+        invoke(&path, root, &args)
+    };
+    let concurrent = std::thread::scope(|scope| {
+        let first = scope.spawn(|| import(&a, "first-start", None));
+        let retry = scope.spawn(|| import(&a, "first-start", None));
+        [first.join().unwrap(), retry.join().unwrap()]
+    });
+    for output in concurrent {
+        let output = output?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let charge = status(&a)?["staging"]["charged_bytes"].as_u64().unwrap();
+    assert!(charge > 3 * 1024);
+    assert!(
+        import(&a, "first-start", Some(&charge.to_string()))?
+            .status
+            .success()
+    );
+    assert_eq!(status(&a)?["staging"]["charged_bytes"], charge);
+    let over = import(&b, "second-start", None)?;
+    assert!(!over.status.success());
+    let diagnostic: Value = serde_json::from_slice(&over.stderr)?;
+    assert_eq!(diagnostic["code"], "staging_limit_exceeded");
+    assert_eq!(status(&a)?["staging"]["charged_bytes"], charge);
+    assert_eq!(status(&b)?.get("checkpoint"), Some(&Value::Null));
+    assert!(
+        import(&b, "second-start", Some("1000000"))?
+            .status
+            .success()
+    );
+    Archive::open(&path)?.blob(&data[&ids[2]], public)?;
+    let second_charge = status(&b)?["checkpoint"]["staged_bytes"].as_u64().unwrap();
+
+    let cancel = |head: &str| run(&path, root, &["import-cancel", head]);
+    assert_eq!(cancel(&a)?["cancelled"], true);
+    assert_eq!(cancel(&a)?["cancelled"], false);
+    assert_eq!(status(&a)?.get("checkpoint"), Some(&Value::Null));
+    assert_eq!(status(&a)?["staging"]["charged_bytes"], second_charge);
+    let db = rusqlite::Connection::open(&path)?;
+    let retained = |id: Id| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM archive_extents WHERE id=?1)
+             OR EXISTS(SELECT 1 FROM archive_extent_blocks WHERE id=?1)",
+            [id.to_string()],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    assert!(retained(ids[0])?);
+    assert!(!retained(ids[1])?);
+    assert!(retained(ids[2])?);
+    let archive = Archive::open(&path)?;
+    let local = archive.snapshot_id("local admission", Default::default())?;
+    assert_eq!(archive.resolve_head(local, ids[2], "read")?, data[&ids[2]]);
+    assert!(import(&b, "second-end", None)?.status.success());
+    assert!(cancel(&b).is_err());
+    assert_eq!(status(&b)?["staging"]["charged_bytes"], 0);
+    assert_eq!(
+        Archive::open_for_read(&path)?.resolve_head(second.id()?, ids[0], "read")?,
+        data[&ids[0]]
+    );
+
+    let previous = root.join("previous.db");
+    run(&previous, root, &["init"])?;
+    // The preceding release did not create the paged-import accounting schema.
+    rusqlite::Connection::open(&previous)?.execute_batch(
+        "DROP TABLE archive_exchange_staged_pages;
+         DROP TABLE archive_exchange_usage;
+         DROP TABLE archive_exchange_staging_limit;
+         DROP INDEX archive_exchange_staged_object;",
+    )?;
+    let bytes = fs::read(&previous)?;
+    for args in [
+        vec!["init"],
+        vec!["status"],
+        vec!["import-status", &a],
+        vec!["import", "first-start", "--expected-head", &a],
+        vec!["import-cancel", &a],
+    ] {
+        let rejected = invoke(&previous, root, &args)?;
+        assert!(!rejected.status.success());
+        let diagnostic: Value = serde_json::from_slice(&rejected.stderr)?;
+        assert_eq!(diagnostic["code"], "unsupported_archive_schema");
+        assert_eq!(fs::read(&previous)?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn import_cancel_preserves_a_missing_path_and_rejects_an_empty_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("archive.sqlite");
+    let head = Id::blob(b"import head").to_string();
+    let args = ["import-cancel", &head];
+    assert_eq!(run(&path, root, &args)?["cancelled"], false);
+    assert!(!path.exists());
+    fs::File::create_new(&path)?;
+    let rejected = invoke(&path, root, &args)?;
+    assert!(!rejected.status.success());
+    let diagnostic: Value = serde_json::from_slice(&rejected.stderr)?;
+    assert_eq!(diagnostic["code"], "unsupported_archive_schema");
+    assert!(fs::read(&path)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn search_failures_have_the_same_codes_on_stderr_and_in_session_responses() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    let path = root.join("archive.sqlite");
+    run(&path, root, &["init"])?;
+    let head = Id::blob(b"unregistered snapshot");
+    let query = Id::record(b"exact lookup");
+    let request = serde_json::to_string(&json!({"op":"find","head":head,"query":query}))?;
+    for code in ["unknown_snapshot", "unsupported_archive_schema"] {
+        if code == "unsupported_archive_schema" {
+            rusqlite::Connection::open(&path)?
+                .execute_batch("DROP TABLE archive_exchange_usage")?;
+        }
+        let before = fs::read(&path)?;
+        let failed = invoke(
+            &path,
+            root,
+            &["find", &query.to_string(), "--head", &head.to_string()],
+        )?;
+        assert!(!failed.status.success());
+        let diagnostic: Value = serde_json::from_slice(&failed.stderr)?;
+        assert_eq!(diagnostic["code"], code);
+        let session = invoke_stdin(
+            &path,
+            root,
+            &["search-session"],
+            format!("{{}}\n{request}\n").as_bytes(),
+        )?;
+        assert!(session.status.success());
+        let responses = String::from_utf8(session.stdout)?;
+        let responses: Vec<Value> = responses
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<serde_json::Result<_>>()?;
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["code"], "invalid_json");
+        assert_eq!(responses[1], diagnostic);
+        assert_eq!(fs::read(&path)?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn archive_open_checks_object_definitions_with_and_without_a_search_index() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let current = root.join("current.sqlite");
+    run(&current, root, &["init"])?;
+    let db = rusqlite::Connection::open(&current)?;
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+        0
+    );
+    db.pragma_update(None, "user_version", 42)?;
+    db.execute_batch(
+        "DROP VIEW available_releases;
+         CREATE VIEW available_releases AS SELECT head FROM releases
+         -- Exclude withdrawn releases.
+         except /* set difference */ SELECT head FROM suspended_releases;",
+    )?;
+    drop(db);
+    run(&current, root, &["snapshot", "working"])?;
+    let status = run(&current, root, &["status"])?;
+    run(&current, root, &["prepare-search", "--lexical"])?;
+    rusqlite::Connection::open(&current)?.execute_batch(
+        "DROP INDEX rep_search_sources_entry;
+         CREATE INDEX REP_SEARCH_SOURCES_ENTRY on rep_search_sources ( entry );",
+    )?;
+    assert_eq!(run(&current, root, &["status"])?, status);
+    run(&current, root, &["init"])?;
+
+    for change in [
+        "ALTER TABLE archive_exchange_usage ADD COLUMN obsolete TEXT",
+        "ALTER TABLE attempts DROP COLUMN closure",
+        "DROP TRIGGER archive_catalog_append",
+        "DROP TABLE reservation_ledger",
+        "DROP VIEW available_releases; CREATE VIEW available_releases AS SELECT head FROM releases",
+        "DROP INDEX rep_search_sources_entry",
+        "DROP INDEX custody_restricted_heads;
+         CREATE INDEX custody_restricted_heads ON custody_heads(id)
+         WHERE json_extract(CAST(data AS TEXT),'$.restricted ')=1",
+        "CREATE TABLE rep_search_schema(version INTEGER PRIMARY KEY CHECK(version=8));
+         INSERT INTO rep_search_schema VALUES(8)",
+        "CREATE TABLE obsolete(value TEXT)",
+        "PRAGMA application_id=0",
+    ] {
+        let path = root.join("incompatible.sqlite");
+        fs::copy(&current, &path)?;
+        rusqlite::Connection::open(&path)?.execute_batch(change)?;
+        let before = fs::read(&path)?;
+        for args in [["status"], ["init"]] {
+            let output = invoke(&path, root, &args)?;
+            assert!(!output.status.success(), "{args:?} accepted {change}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("unsupported archive schema"),
+                "{args:?} with {change}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(fs::read(&path)?, before, "{args:?} changed the archive");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn research_handoffs_include_followups_to_followups_at_the_pinned_horizon() -> Result<()> {
+    for (field, subject, method, first, second) in [
+        (
+            "astronomy",
+            "Orbital period",
+            "Transit timing",
+            "Clock calibration",
+            "Barycentric time adjustment",
+        ),
+        (
+            "epigraphy",
+            "Letter reading",
+            "Compare rubbings",
+            "Revised tracing",
+            "Dating of the revised tracing",
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let source = root.join("source.sqlite");
+        let peer = root.join("peer.sqlite");
+        let put = |kind: &str, text: &str, inputs: Value| {
+            document(
+                root,
+                &source,
+                json!({
+                    "kind": kind, "subject": subject, "scope": field,
+                    "fields": {"statement":text}, "inputs":inputs
+                }),
+            )
+        };
+        let question = put("question", subject, json!([]))?;
+        let proof = put("derivation", method, json!([]))?;
+        let claim = put(
+            "claim",
+            subject,
+            json!([{"role":"question","target":question}]),
+        )?;
+        put(
+            "argument",
+            method,
+            json!([{"role":"claim","target":claim},{"role":"proof","target":proof}]),
+        )?;
+        let notice = put("notice", first, json!([{"role":"target","target":proof}]))?;
+        fs::write(root.join("source.txt"), first)?;
+        let capture = |context| {
+            run(
+                &source,
+                root,
+                &["capture", "source.txt", "text/plain", "--for", context],
+            )
+        };
+        let evidence = capture(identifier(&proof))?;
+        let old = run(&source, root, &["snapshot", field])?;
+        let correction = put("notice", second, json!([{"role":"target","target":notice}]))?;
+        fs::write(root.join("source.txt"), second)?;
+        let followup = capture(identifier(&evidence["occurrence"]))?;
+        let head = run(&source, root, &["snapshot", "--continue"])?;
+        for (cut, name, complete_chain) in
+            [(&old, "first.json", false), (&head, "second.json", true)]
+        {
+            run(&source, root, &["export", identifier(cut), name])?;
+            run(
+                &peer,
+                root,
+                &["import", name, "--expected-head", identifier(cut)],
+            )?;
+            for db in [&source, &peer] {
+                let inspect = |budget| {
+                    run(
+                        db,
+                        root,
+                        &[
+                            "question",
+                            identifier(&question),
+                            "--head",
+                            identifier(cut),
+                            "--budget",
+                            budget,
+                        ],
+                    )
+                };
+                let view = inspect("1000")?;
+                assert_eq!(view["limited_coverage"], false);
+                let shown = |id: &Value| {
+                    view["records"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["id"] == *id)
+                };
+                assert!(shown(&notice) && shown(&evidence["occurrence"]));
+                assert_eq!(shown(&correction), complete_chain);
+                assert_eq!(shown(&followup["occurrence"]), complete_chain);
+                assert_eq!(inspect("1")?["limited_coverage"], true);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn search_and_preparation_require_an_existing_archive() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("absent.sqlite");
+    for args in [
+        &["find", "stratigraphy"][..],
+        &["find", "stratigraphy", "--prepare"],
+        &["prepare-search", "--lexical", "--rebuild-index"],
+    ] {
+        assert!(!invoke(&path, dir.path(), args)?.status.success());
+        assert!(!path.exists());
+    }
+    fs::write(&path, b"")?;
+    assert!(
+        !invoke(&path, dir.path(), &["find", "stratigraphy"])?
+            .status
+            .success()
+    );
+    assert_eq!(fs::metadata(&path)?.len(), 0);
     Ok(())
 }

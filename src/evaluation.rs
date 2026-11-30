@@ -8,6 +8,7 @@ mod inventory;
 mod manifest_tests;
 mod measurement;
 pub(crate) mod notice_coverage;
+mod open_tasks;
 mod question;
 mod replay;
 mod reviewed_warrant;
@@ -26,9 +27,10 @@ use dependency_correction::{
 pub use impact::Impact;
 pub(crate) use inventory::{EvidenceView, ReadInventory};
 use measurement::Predicate;
-pub use question::{QuestionRecord, QuestionView};
+pub use open_tasks::{OpenTask, OpenTaskKey};
+pub use question::{QuestionCoverageReason, QuestionRecord, QuestionView, ReadStatus};
 pub(crate) use replay::rebuild_receipt;
-pub use replay::{Reassessment, ReceiptReplay};
+pub use replay::{AssessmentScope, Reassessment, ReceiptReplay};
 pub(crate) use reviewed_warrant::ReviewDependencies;
 pub use reviewed_warrant::WarrantReview;
 
@@ -43,7 +45,7 @@ fn check_only(predicate: &str) -> bool {
 
 use crate::{
     profile::{Document, Kind, RESEARCH_POLICY, link},
-    store::{Archive, ByteBudget, InventoryReader, Snapshot},
+    store::{Archive, InventoryReadBudget, InventoryReader, Snapshot},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -118,14 +120,14 @@ pub struct Check {
     pub inputs: Vec<Id>,
 }
 #[derive(PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Receipt {
     pub checks: Vec<Check>,
     pub result: Option<Standing>,
     pub horizon_complete: bool,
     pub branches: Vec<Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub argument_evidence: Vec<ArgumentEvidence>,
-    pub obligations: BTreeSet<String>,
+    pub open_tasks: BTreeSet<OpenTask>,
     pub dependencies: BTreeSet<Id>,
     pub visible_notices: BTreeSet<Id>,
     pub applicable_notices: BTreeSet<Id>,
@@ -156,7 +158,10 @@ impl Receipt {
     }
     pub(crate) fn unknown(&mut self, name: &str, reason: &str, ids: &[Id]) {
         self.check(name, Status::Unknown, reason, ids);
-        self.obligations.insert(reason.into());
+        self.open(
+            OpenTaskKey::new("check", None, ids).criterion(None, name),
+            reason,
+        );
     }
 }
 pub type Evaluation<'a> = EvaluationContext<'a, 'a>;
@@ -258,9 +263,11 @@ impl<'db> EvaluationContext<'_, 'db> {
                 matches!(action.as_str(), "withdraw" | "challenge" | "replace"),
                 "unrecognised notice action"
             );
-            out.obligations.insert(format!(
-                "{action} requires a fresh warrant for the affected argument"
-            ));
+            out.open_named(
+                &format!("notice-{action}"),
+                &[id],
+                &format!("{action} requires a fresh warrant for the affected argument"),
+            );
             open = true;
         }
         Ok(open)
@@ -446,10 +453,16 @@ impl<'db> EvaluationContext<'_, 'db> {
                         &[p_id, sig],
                     );
                 } else {
-                    out.unknown(
+                    out.check(
                         "physical warrant",
+                        Status::Unknown,
                         "missing joint-bound warrant",
                         &[p_id, sig],
+                    );
+                    out.open_named(
+                        "joint-bound-warrant",
+                        &[p_id],
+                        "missing joint-bound warrant",
                     );
                 }
                 Ok(vec![])
@@ -536,6 +549,12 @@ impl<'db> EvaluationContext<'_, 'db> {
                         outcomes.push(side);
                     }
                 } else {
+                    ensure!(
+                        !r.fields.contains_key("evaluator")
+                            && !r.fields.contains_key("original_query"),
+                        "native assessment requires a transcript"
+                    );
+                    proof.case_attribution_missing = result == Standing::Contested;
                     ensure!(
                         !typed || result != Standing::Supported,
                         "delegated training target needs a typed outcome receipt"
@@ -634,11 +653,12 @@ pub fn assess(store: &Archive, s: &Snapshot, q: &Query) -> Result<Receipt> {
     })
 }
 
-#[derive(Default)]
 pub(crate) struct Assessment {
     pub(crate) receipt: Receipt,
     pub(crate) withdrawals: WithdrawalChecks,
-    bytes_left: ByteBudget,
+    read_budget: InventoryReadBudget,
+    checked_arguments: BTreeSet<Id>,
+    fresh_authorities: BTreeSet<String>,
 }
 
 pub(crate) fn assess_with_inventory(
@@ -662,8 +682,11 @@ fn assess_in(
     inventory: &mut ReadInventory,
 ) -> Result<Assessment> {
     let mut assessment = Assessment {
-        bytes_left: ByteBudget::new(q.byte_limit),
-        ..Assessment::default()
+        receipt: Receipt::default(),
+        withdrawals: WithdrawalChecks::default(),
+        read_budget: InventoryReadBudget::new(q.byte_limit),
+        checked_arguments: BTreeSet::new(),
+        fresh_authorities: BTreeSet::new(),
     };
     let out = &mut assessment.receipt;
     let withdrawals = &mut assessment.withdrawals;
@@ -703,11 +726,11 @@ fn assess_in(
             horizon,
             q,
             out,
-            &mut assessment.bytes_left,
+            assessment.read_budget.bytes_mut(),
             coverage.as_ref(),
         )?;
         for &id in &q.previous_receipts {
-            let prior = horizon.read(id)?;
+            let prior = horizon.read_bounded(id, &mut assessment.read_budget)?;
             ensure!(
                 prior.kind == Kind::Assessment && prior.one("claim")? == q.target,
                 "previous receipt covers another target"
@@ -746,6 +769,7 @@ fn assess_in(
         }
         let mut correction_exclusions: BTreeMap<Id, usize> = BTreeMap::new();
         for &arg in &q.arguments {
+            let earlier_tasks = std::mem::take(&mut out.open_tasks);
             let evidence = horizon.explain(&[arg], "read", q.budget, 48);
             // Preserve the archival provenance used to replay historical receipts.
             out.dependencies.extend(&evidence.visited);
@@ -772,14 +796,11 @@ fn assess_in(
                     "argument has missing or restricted inputs",
                     &[arg],
                 );
+                out.finish_argument_tasks(arg, earlier_tasks);
                 proof.finish(out);
                 continue;
             }
             let result = (|| -> Result<Vec<Standing>> {
-                ensure!(
-                    premises.frontier.is_empty(),
-                    "argument has missing or restricted inputs"
-                );
                 let a = argument?;
                 ensure!(
                     a.subject == c.subject && a.scope == c.scope && a.one("claim")? == q.target,
@@ -867,6 +888,9 @@ fn assess_in(
                 proof.require_source()?;
                 Ok(results)
             })();
+            if result.is_ok() {
+                assessment.checked_arguments.insert(arg);
+            }
             match result {
                 Ok(results) if !score => {
                     proof.record_alternatives(&results);
@@ -881,6 +905,7 @@ fn assess_in(
                 Ok(_) => {}
                 Err(e) => out.unknown("argument warrant", &e.to_string(), &[arg]),
             }
+            out.finish_argument_tasks(arg, earlier_tasks);
             proof.finish(out);
         }
         if !q.arguments.is_empty() {
@@ -915,6 +940,7 @@ fn assess_in(
             let max_age: u64 = view.policy.field("max_age")?;
             let sources: Vec<String> = view.policy.field("required_sources")?;
             ensure!(!sources.is_empty(), "no current authority named");
+            let mut all_fresh = true;
             for source in sources {
                 let mut fresh = false;
                 for (&id, d) in &view.inventory.documents {
@@ -943,10 +969,25 @@ fn assess_in(
                         break;
                     }
                 }
-                ensure!(
-                    fresh,
-                    "required notice authority unavailable or stale: {source}"
-                )
+                if fresh {
+                    assessment.fresh_authorities.insert(source);
+                } else {
+                    all_fresh = false;
+                    let reason =
+                        format!("required notice authority unavailable or stale: {source}");
+                    let inputs = [q.target, q.policy];
+                    out.check("query completeness", Status::Unknown, &reason, &inputs);
+                    out.open(
+                        OpenTaskKey {
+                            authority: Some(source),
+                            ..OpenTaskKey::new("notice-freshness", None, &inputs)
+                        },
+                        &reason,
+                    );
+                }
+            }
+            if !all_fresh {
+                return Ok(());
             }
         }
         out.horizon_complete = true;
@@ -954,12 +995,14 @@ fn assess_in(
             let result = out.claim_standing(None)?;
             out.result = Some(result);
             if result == Standing::Contested {
-                out.obligations
-                    .insert("adjudicate competing admissible accounts".into());
+                out.open_named(
+                    "adjudicate-conflict",
+                    &[],
+                    "adjudicate competing admissible accounts",
+                );
             }
             if result == Standing::Unresolved {
-                out.obligations
-                    .insert("no decisive admitted argument".into());
+                out.open_named("establish-warrant", &[], "no decisive admitted argument");
             }
         }
         Ok(())
@@ -1015,11 +1058,11 @@ fn deposit_receipt_in(
     horizon: &InventoryReader<'_>,
     q: &Query,
     assessment: &mut Assessment,
-    predecessor: Option<Id>,
+    reassessment: Option<(Id, &BTreeSet<OpenTask>)>,
 ) -> Result<Id> {
     let snapshot_id = horizon.deposit_manifest()?;
-    let document = receipt_document(horizon, snapshot_id, q, &assessment.receipt, predecessor)?;
-    horizon.deposit_derived(&document, &mut assessment.bytes_left, None)
+    let document = receipt_document(horizon, snapshot_id, q, &assessment.receipt, reassessment)?;
+    horizon.deposit_derived(&document, assessment.read_budget.bytes_mut(), None)
 }
 
 pub(crate) fn receipt_document(
@@ -1027,7 +1070,7 @@ pub(crate) fn receipt_document(
     snapshot_id: Id,
     q: &Query,
     r: &Receipt,
-    predecessor: Option<Id>,
+    reassessment: Option<(Id, &BTreeSet<OpenTask>)>,
 ) -> Result<Document> {
     let mut edges = vec![
         link("claim", q.target),
@@ -1054,7 +1097,7 @@ pub(crate) fn receipt_document(
             .iter()
             .map(|id| link("previous-receipt", *id)),
     );
-    edges.extend(predecessor.map(|id| link("reassessed-from", id)));
+    edges.extend(reassessment.map(|(id, _)| link("reassessed-from", id)));
     edges.extend(
         q.required_notices
             .iter()
@@ -1065,12 +1108,15 @@ pub(crate) fn receipt_document(
     let scope = claim
         .as_ref()
         .map_or("unresolved interpretation", |c| &c.scope);
-    let fields = json!({
+    let mut fields = json!({
         "predicate": claim.as_ref().and_then(|c|c.field::<String>("predicate").ok()).unwrap_or_else(||"uninterpreted".into()),
         "result": r.result,
         "original_transcript": r,
         "original_query": q,
         "evaluator": EVALUATOR_ID,
     });
+    if let Some((_, tasks)) = reassessment {
+        fields["carried_open_tasks"] = serde_json::to_value(tasks)?;
+    }
     Document::new(Kind::Assessment, subject, scope, fields, edges)
 }

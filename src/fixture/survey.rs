@@ -1,8 +1,10 @@
 //! A synthetic household survey. Duplicate forms and blank responses have distinct effects.
 use super::{fixture_key, put, query, sign};
 use crate::{
-    conformance::{Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
-    evaluation::Status,
+    conformance::{
+        AdjudicatedCase, Cases, ExpectedArgument, RequiredCheck, SuiteKey, add_adjudicated_packet,
+    },
+    evaluation::{OpenTaskKey, Standing, Status, WarrantBasis},
     profile::{Kind, RESEARCH_POLICY, link},
     store::Archive,
 };
@@ -114,31 +116,71 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
     };
     add_adjudicated_packet(
         dir,
+        "survey-research",
         "household-survey",
         &db,
         &head,
         [
-            (
-                "distinct-households",
-                &reported,
-                "supported",
-                vec![
-                    RequiredCheck::new(count_arg, "sample-description", Status::Pass, forms)
-                        .with_branches(vec![json!({"unique_reported_units":15})]),
+            AdjudicatedCase {
+                name: "distinct-households",
+                query: &reported,
+                verdict: "supported",
+                checks: vec![
+                    RequiredCheck::new(
+                        count_arg,
+                        "sample-description",
+                        Status::Pass,
+                        forms.clone(),
+                    )
+                    .with_branches(vec![json!({"unique_reported_units":15})]),
                 ],
-            ),
-            (
-                "majority-completed-ballots",
-                &answered,
-                "supported",
-                reviewed(answered.arguments[0], answered_review, Status::Pass),
-            ),
-            (
-                "majority-all-eligible",
-                &roster,
-                "unresolved",
-                reviewed(roster.arguments[0], roster_review, Status::Unknown),
-            ),
+                tasks: vec![],
+                arguments: vec![
+                    ExpectedArgument::new(
+                        count_arg,
+                        "sample-description",
+                        WarrantBasis::Computed,
+                        Some(Standing::Supported),
+                    )
+                    .with_sources(count_arg, forms.iter().copied()),
+                ],
+            },
+            AdjudicatedCase {
+                name: "majority-completed-ballots",
+                query: &answered,
+                verdict: "supported",
+                checks: reviewed(answered.arguments[0], answered_review, Status::Pass),
+                tasks: vec![],
+                arguments: vec![
+                    ExpectedArgument::new(
+                        answered.arguments[0],
+                        "reviewed-warrant",
+                        WarrantBasis::Reviewed,
+                        Some(Standing::Supported),
+                    )
+                    .with_required_sources(answered_review, forms.iter().copied()),
+                ],
+            },
+            AdjudicatedCase {
+                name: "majority-all-eligible",
+                query: &roster,
+                verdict: "unresolved",
+                checks: reviewed(roster.arguments[0], roster_review, Status::Unknown),
+                tasks: vec![
+                    OpenTaskKey::new("review-criterion", Some(roster.arguments[0]), &[profile])
+                        .criterion(None, "majority"),
+                    OpenTaskKey::new("establish-warrant", None, &[]),
+                ],
+                arguments: vec![
+                    ExpectedArgument::new(
+                        roster.arguments[0],
+                        "reviewed-warrant",
+                        WarrantBasis::Reviewed,
+                        Some(Standing::Unresolved),
+                    )
+                    .with_required_sources(roster_review, forms),
+                ],
+            },
         ],
         (cases, key),
     )

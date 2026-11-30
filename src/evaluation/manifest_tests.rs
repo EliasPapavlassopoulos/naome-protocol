@@ -39,11 +39,77 @@ fn freshness_requires_canonical_manifest_bytes() -> Result<()> {
         } else {
             assert_eq!(new.result, Some(Standing::Unresolved));
             assert!(
-                new.obligations
+                new.obligations()
                     .contains("required notice authority unavailable or stale: West")
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn reassessment_distinguishes_missing_freshness_by_authority() -> Result<()> {
+    let archive = Archive::memory()?;
+    let seed = fixture::seed(&archive)?;
+    let mut query = seed.queries[2].clone();
+    let mut policy = archive.read(&archive.head(seed.s0)?, query.policy, "read")?;
+    policy
+        .fields
+        .insert("required_sources".into(), json!(["West", "East"]));
+    query.policy = archive.document(&policy, Id::blob(PUBLIC))?;
+    query.current_at = Some(100);
+    let attest_inventory = |issuer, time| -> Result<()> {
+        let head = archive.snapshot(issuer, Default::default())?;
+        let id = archive.deposit_manifest(&head)?;
+        let witness = fixture::put(
+            &archive,
+            Kind::Occurrence,
+            issuer,
+            "notice-horizon",
+            json!({"time": time}),
+            vec![link("inventory", id)],
+        )?;
+        fixture::sign(&archive, witness, "notice-horizon", "horizon", 5)?;
+        Ok(())
+    };
+    let empty = archive.snapshot_id("neither issuer", Default::default())?;
+    let (both_missing, receipt) = archive.assess_and_deposit(empty, &query)?;
+    let missing: std::collections::BTreeSet<_> = receipt
+        .open_tasks
+        .iter()
+        .filter_map(|task| task.key.authority.as_deref())
+        .collect();
+    assert_eq!(missing, ["West", "East"].into());
+    attest_inventory("East", 99)?;
+    let first = archive.snapshot_id("first", Default::default())?;
+    let initial = archive.reassess(first, both_missing, &[], None)?;
+    assert!(initial.new_open_tasks.is_empty());
+    assert_eq!(initial.cleared_open_tasks.len(), 1);
+    assert_eq!(
+        initial
+            .cleared_open_tasks
+            .first()
+            .unwrap()
+            .key
+            .authority
+            .as_deref(),
+        Some("East")
+    );
+    let previous = initial.id;
+    attest_inventory("West", 199)?;
+    let later = archive.snapshot_id("later", [first].into())?;
+    let update = archive.reassess(later, previous, &[], Some(200))?;
+    assert!(!update.receipt.horizon_complete);
+    for (tasks, issuer) in [
+        (&update.cleared_open_tasks, "West"),
+        (&update.new_open_tasks, "East"),
+    ] {
+        assert_eq!(tasks.len(), 1);
+        let key = serde_json::to_value(&tasks.first().unwrap().key)?;
+        assert_eq!(key["authority"], issuer);
+    }
+    assert!(archive.replay_local_assessment(previous)?.matches);
+    assert!(archive.replay_local_assessment(update.id)?.matches);
     Ok(())
 }
 

@@ -45,7 +45,11 @@ pub struct ExchangeProgress {
     pub head: Id,
     pub continuation: Option<Id>,
     pub complete: bool,
+    /// Packets in this page, including on redelivery.
     pub packets: usize,
+    /// Cumulative receiver state committed by this import. Absent on export.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<ExchangeImportStatus>,
 }
 
 /// Durable checkpoint of a paged import.
@@ -60,6 +64,8 @@ pub struct ExchangeImportStatus {
     pub omitted: u64,
     /// Whether the entire inventory range has been acknowledged.
     pub complete: bool,
+    /// Logical bytes charged to this pending transfer.
+    pub staged_bytes: u64,
 }
 
 impl ExchangePage {
@@ -75,38 +81,58 @@ impl ExchangePage {
             continuation: if self.complete { None } else { self.last },
             complete: self.complete,
             packets: self.packets.len(),
+            checkpoint: None,
         }
     }
 }
 
 impl Archive {
-    /// Inspect paged imports at this exact head without changing the archive.
-    pub fn exchange_import_status(&self, head: Id) -> Result<Vec<ExchangeImportStatus>> {
+    /// Logical bytes charged across all pending page imports and the archive's configured limit.
+    pub fn exchange_staging_budget(&self) -> Result<(u64, u64)> {
         self.with_read_view(|| {
-            let sql =
-                "SELECT cursor,seen,supplied,complete FROM archive_exchange_sessions WHERE head=?";
-            let mut query = self.db.prepare_cached(sql)?;
-            let mut rows = query.query([head.to_string()])?;
-            let mut sessions = Vec::new();
-            while let Some(row) = rows.next()? {
-                let examined = u64::try_from(row.get::<_, i64>(1)?)?;
-                let supplied = u64::try_from(row.get::<_, i64>(2)?)?;
-                let omitted = examined
-                    .checked_sub(supplied)
-                    .context("invalid exchange packet count")?;
-                sessions.push(ExchangeImportStatus {
-                    cursor: row
-                        .get::<_, Option<String>>(0)?
-                        .map(|id| id.parse())
-                        .transpose()?,
-                    examined,
-                    supplied,
-                    omitted,
-                    complete: row.get(3)?,
-                });
-            }
-            Ok(sessions)
+            Ok((
+                u64::try_from(super::staging::usage(&self.db)?)?,
+                u64::try_from(super::staging::limit(&self.db)?)?,
+            ))
         })
+    }
+
+    /// Cancel an incomplete page import, retaining admitted data and other pending transfers.
+    pub fn cancel_exchange_import(&mut self, head: Id) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cancelled = super::staging::cancel(&tx, &head.to_string())?;
+        tx.commit()?;
+        Ok(cancelled)
+    }
+
+    /// The last acknowledged checkpoint for this head, including completed imports.
+    pub fn exchange_import_status(&self, head: Id) -> Result<Option<ExchangeImportStatus>> {
+        let mut query = self.db.prepare_cached(
+            "SELECT cursor,seen,supplied,complete,coalesce(u.bytes,0)
+             FROM archive_exchange_sessions s LEFT JOIN archive_exchange_usage u USING(head)
+             WHERE s.head=?",
+        )?;
+        let mut rows = query.query([head.to_string()])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let examined = u64::try_from(row.get::<_, i64>(1)?)?;
+        let supplied = u64::try_from(row.get::<_, i64>(2)?)?;
+        Ok(Some(ExchangeImportStatus {
+            cursor: row
+                .get::<_, Option<String>>(0)?
+                .map(|id| id.parse())
+                .transpose()?,
+            examined,
+            supplied,
+            omitted: examined
+                .checked_sub(supplied)
+                .context("invalid exchange packet count")?,
+            complete: row.get(3)?,
+            staged_bytes: u64::try_from(row.get::<_, i64>(4)?)?,
+        }))
     }
 
     /// Export a consecutive range with membership and custody access witnesses.
@@ -308,6 +334,16 @@ impl Archive {
         head: Id,
         page: &ExchangePage,
     ) -> Result<ExchangeProgress> {
+        self.import_pinned_exchange_page_with_limit(head, page, None)
+    }
+
+    /// Verify a page, optionally updating the archive's staging limit on successful admission.
+    pub fn import_pinned_exchange_page_with_limit(
+        &mut self,
+        head: Id,
+        page: &ExchangePage,
+        max_staged_bytes: Option<u64>,
+    ) -> Result<ExchangeProgress> {
         ensure!(
             page.head == head,
             "exchange page does not match expected head"
@@ -341,9 +377,11 @@ impl Archive {
             page.after == cursor || duplicate,
             "previous exchange page has not been acknowledged"
         );
-        let witnesses = Witnesses::begin(&tx)?;
+        let pending = (!complete).then_some(key.as_str());
+        let witnesses = Witnesses::for_import(&tx, pending)?;
+        let mut staged_bytes = 0;
         for (&id, data) in &page.pages {
-            witnesses.install(id, data)?;
+            staged_bytes += witnesses.install(id, data)?;
         }
         let mut tree = Tree::new(&tx);
         let mut ids = Vec::new();
@@ -351,7 +389,7 @@ impl Archive {
             page.after,
             |id| {
                 witnesses.used(id)?;
-                tree.read(id)
+                tree.read_with_staged(id, pending)
             },
             |id| {
                 if ids.len() == page.examined {
@@ -382,7 +420,7 @@ impl Archive {
             {
                 verify_access(descriptor, p.id, p.access, |id| {
                     witnesses.used(id)?;
-                    tree.read(id)
+                    tree.read_with_staged(id, pending)
                 })?;
             }
             let record = p.decode(&mut bytes)?;
@@ -400,8 +438,9 @@ impl Archive {
             }
             if complete {
                 insert(&tx, p.id, &bytes, p.access)?;
-            } else {
-                supplied += i64::from(stage_packet(&tx, &key, p.id, p.access, &bytes)?);
+            } else if stage_packet(&tx, &key, p.id, p.access, &bytes)? {
+                supplied += 1;
+                staged_bytes += bytes.len() + super::staging::ENTRY_BYTES;
             }
             if let Some(record) = record
                 && let Some(remaining) = link_budget.checked_sub(record.edges.len())
@@ -410,7 +449,8 @@ impl Archive {
                 indexed_records += 1;
                 let record_id = p.id.to_string();
                 for edge in record.edges {
-                    backlinks.execute(params![key, edge.target.to_string(), record_id])?;
+                    staged_bytes += super::staging::ENTRY_BYTES
+                        * backlinks.execute(params![key, edge.target.to_string(), record_id])?;
                 }
             }
             witnesses.link(p.id, &bytes)?;
@@ -418,11 +458,9 @@ impl Archive {
         }
         drop(backlinks);
         witnesses.finish()?;
-        let mut progress = page.progress();
+        let encoded_descriptor = serde_json::to_vec(descriptor)?;
         let mut access_changed = false;
         if duplicate {
-            progress.complete = complete;
-            progress.continuation = if complete { None } else { cursor };
             if supplied != 0 {
                 tx.execute(
                     "UPDATE archive_exchange_sessions SET supplied=supplied+?
@@ -453,6 +491,7 @@ impl Archive {
                 )?;
             }
             if finished {
+                super::staging::publish_pages(&tx, &key)?;
                 let conflicts = publish_packets(&tx, &key)?;
                 supplied -= conflicts;
                 let snapshot = Snapshot::header(page.manifest.clone());
@@ -469,7 +508,7 @@ impl Archive {
                     page.last.map(|id| id.to_string()),
                     i64::try_from(total)?,
                     finished,
-                    serde_json::to_vec(descriptor)?,
+                    encoded_descriptor,
                     prior_supplied + supplied,
                 ],
             )?;
@@ -478,6 +517,29 @@ impl Archive {
             crate::store::search_index::invalidate_access_scope(&tx, &key)?;
             self.suspend_release_on_exchange_access(head)?;
         }
+        super::staging::account(
+            &tx,
+            &key,
+            complete || finished,
+            staged_bytes,
+            encoded_descriptor.len(),
+            max_staged_bytes,
+        )?;
+        // Read our own acknowledged state before releasing the writer lock.
+        let checkpoint = self
+            .exchange_import_status(head)?
+            .context("missing exchange checkpoint")?;
+        let progress = ExchangeProgress {
+            head,
+            continuation: if checkpoint.complete {
+                None
+            } else {
+                checkpoint.cursor
+            },
+            complete: checkpoint.complete,
+            packets: page.packets.len(),
+            checkpoint: Some(checkpoint),
+        };
         tx.commit()?;
         Ok(progress)
     }

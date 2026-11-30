@@ -129,7 +129,7 @@ impl Snapshot {
     }
     pub(super) fn verify_head(&self, id: Id) -> Result<()> {
         self.validate_header()?;
-        ensure!(self.id()? == id, "invalid snapshot manifest");
+        self.manifest.verify(id)?;
         let (ids, _) = self.manifest.witness(&self.pages)?;
         ensure!(ids == self.objects, "inconsistent snapshot inventory");
         Ok(())
@@ -208,6 +208,10 @@ impl InventoryReadBudget {
 
     pub(crate) fn bytes_mut(&mut self) -> &mut ByteBudget {
         &mut self.bytes
+    }
+
+    pub(crate) fn into_bytes(self) -> ByteBudget {
+        self.bytes
     }
 
     pub(crate) fn with_bytes(bytes: ByteBudget) -> Self {
@@ -768,6 +772,7 @@ impl Archive {
                 .query_row([full.as_ref().map_or(0, |seal| seal.2)], |row| row.get(0))?;
             let (_, current_epoch) = self.archive_revision()?;
             Ok(super::ArchiveStatus {
+                reservation_ledger: self.reservation_ledger()?,
                 search_head,
                 search_pinned: pin.is_some(),
                 pending_objects: u64::try_from(pending_objects)?,
@@ -930,12 +935,13 @@ impl Archive {
 
     pub fn save(&self, s: &Snapshot) -> Result<Id> {
         s.validate_header()?;
+        let id = s.id()?;
+        s.manifest.verify(id)?;
         // A standalone snapshot supplies no historical manifest packets. Store its main proof.
         let (members, pages) = s.manifest().witness(&s.pages)?;
         ensure!(members == s.objects, "inconsistent snapshot inventory");
         inventory::install(&self.db, &pages)?;
         let bytes = s.bytes()?;
-        let id = Id::blob(&bytes);
         self.db.execute(
             "INSERT OR IGNORE INTO heads VALUES(?,?)",
             params![id.to_string(), bytes],
@@ -1025,7 +1031,7 @@ impl Archive {
             )
             .optional()?;
         if b.is_none()
-            && let Ok(h) = self.custody_head(id)
+            && let Some(h) = self.custody_head_if_present(id)?
         {
             return Ok(Snapshot::header(h.manifest()?));
         }
@@ -1034,7 +1040,7 @@ impl Archive {
             None => {
                 self.raw(id)?
                     .filter(|(_, acl)| *acl == Id::blob(PUBLIC))
-                    .context("unknown snapshot")?
+                    .context(super::ArchiveError::UnknownSnapshot)?
                     .0
             }
         };

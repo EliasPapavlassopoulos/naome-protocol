@@ -2,6 +2,8 @@
 
 This repository contains the Rust archive library, the `nao` CLI, the protocol whitepaper and its interoperable examples. Write repository content in English.
 
+The protocol is designed exclusively for AI agents and other software systems. Design and evaluate the Rust API, CLI and exchange formats for automated decisions. A caller should be able to distinguish success, partial results and failure, and determine its next action from structured data without interpreting human-readable prose.
+
 ## Documentation
 
 - Keep `README.md` to the protocol’s purpose, installation, one working first-use example and pointers to the specification and CLI help. Keep version-specific results, benchmarks, release notes and operational procedures out of the README. Edit it when a change makes those instructions inaccurate or changes what a new user needs to do.
@@ -9,10 +11,12 @@ This repository contains the Rust archive library, the `nao` CLI, the protocol w
 - Keep the whitepaper a standalone research paper about the protocol. Include the problem, model, assumptions, analytical properties, worked examples, related work, limitations and proposed independent evaluation where relevant. Keep benchmark tables, machine-specific measurements, local experiment reports, CI results, release history and troubleshooting out of the paper. Present worked examples and proposed studies as such.
 - Regenerate the checked-in PDF with `python3 tools/ci/whitepaper.py --write` when the TeX changes.
 - Do not add standalone Markdown documentation, implementation notes, handoffs, test reports, benchmark results, logs, sample databases or other run artifacts to the repository or release packages. Put run results in chat, CI logs or an explicitly requested external research record.
-- Keep test fixtures to the minimum bytes that an automated test actually needs. Generate disposable inputs during the test. Check in fixed inputs or expected bytes only when the test depends on that exact historical, compatibility or reference vector. Keep test-only fixtures out of release downloads.
+- Keep test fixtures to the minimum bytes that an automated test actually needs. Generate disposable inputs during the test. Check in fixed inputs or expected bytes only when a test needs an exact reference vector or must reject a specific obsolete encoding. Keep test-only fixtures out of release downloads.
 
 ## Implementation and verification
 
+- Before version 1.0.0, support only the current formats and archive schema. Remove migrations, backfills and backward-compatibility code paths in the same change whenever you encounter them. Test that superseded formats are rejected.
+- Before 1.0.0, validate the SQLite schema directly on every archive open without assigning or incrementing an archive layout version. Verify through read-only and writable CLI commands that rejected archives remain byte-identical.
 - Preserve canonical CBOR record identities, payload identities and access checks. Test replay against the recorded horizon with the current evaluator. Exercise rejection of unsupported formats and archive layouts when changing storage or exchange.
 - Test through the public library or CLI path affected by the change. Cover interruption and retry for changes to admission or replication.
 - Use the pinned Rust toolchain and locked dependencies. The workspace CI runs formatting, Clippy, feature and platform tests. For packaging changes, inspect the built Cargo package and the unpacked native download.

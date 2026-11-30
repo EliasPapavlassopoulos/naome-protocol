@@ -1,10 +1,11 @@
 use crate::{
     executor::{Dispatch, Request},
-    profile::{Document, Kind, PUBLIC, RESEARCH_POLICY, attest, link},
-    store::{Archive, Snapshot},
+    profile::{Document, Kind, PUBLIC, RESEARCH_POLICY, allows, attest, link},
+    store::{Archive, ByteBudget, InventoryReader, ObjectAvailability, Snapshot},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
+use rusqlite::{Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{cmp::Ordering, collections::BTreeSet};
@@ -19,11 +20,20 @@ pub struct ObservationModel {
     pub loss_unit: String,
     pub acquisition_cost: i64,
 }
+fn decimal<S: serde::Serializer>(value: &i128, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(value)
+}
+
+/// Exact rational scores. JSON encodes each integer as a signed decimal string.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct ValueOfInformation {
+    #[serde(serialize_with = "decimal")]
     pub prior_loss_numerator: i128,
+    #[serde(serialize_with = "decimal")]
     pub posterior_loss_numerator: i128,
+    #[serde(serialize_with = "decimal")]
     pub net_gain_numerator: i128,
+    #[serde(serialize_with = "decimal")]
     pub denominator: i128,
 }
 impl ObservationModel {
@@ -180,13 +190,33 @@ impl Archive {
             "plan question mismatch"
         );
         let limit = *r.costs.get("bytes").context("need byte reservation")?;
-        if let Dispatch::AlreadyRecorded { state, witness } =
-            self.reserve(s, r, authority_keys, now)?
-        {
+        let mut output_access = None;
+        let dispatch = self.reserve_checked(s, r, authority_keys, now, |archive| {
+            let grant = InventoryReader::materialized(archive, s).derived_access(
+                &[r.decision, target],
+                &mut ByteBudget::new(crate::evaluation::default_byte_limit()),
+                None,
+            )?;
+            ensure!(
+                allows(&grant, "read"),
+                "execution evidence rights unavailable"
+            );
+            let (access, availability) = archive.store_blob(&grant, Id::blob(PUBLIC))?;
+            ensure!(
+                availability == ObjectAvailability::Available,
+                "execution access descriptor unavailable"
+            );
+            output_access = Some(access);
+            Ok(())
+        })?;
+        if let Dispatch::AlreadyRecorded { state, witness } = dispatch {
             let occurrence = witness.map(|x| x.parse()).transpose()?;
             let closure = match (state.as_str(), occurrence) {
                 ("observed", Some(id)) => {
-                    Some(self.close_payload_check(r, &decision, plan_id, id)?)
+                    let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+                    let closure = self.close_payload_check(&tx, r, &decision, plan_id, id)?;
+                    tx.commit()?;
+                    Some(closure)
                 }
                 _ => None,
             };
@@ -217,16 +247,16 @@ impl Archive {
             vec![link("decision", r.decision), link("descriptor", target)],
         )?;
         let tx = self.db.unchecked_transaction()?;
-        let public = Id::blob(PUBLIC);
-        let id = self.document(&report, public)?;
+        let access = output_access.context("missing execution access descriptor")?;
+        let id = self.document(&report, access)?;
         let signature = self.document(
             &attest(id, &decision.scope, "readback", RESEARCH_POLICY, witness)?,
-            public,
+            access,
         )?;
         let head = self.snapshot("local-executor", [s.id()?].into())?;
         let trusted = [hex::encode(witness.verifying_key().to_bytes())].into();
         self.reconcile_attempt(&head, &r.attempt, id, signature, &trusted)?;
-        let closure = self.close_payload_check(r, &decision, plan_id, id)?;
+        let closure = self.close_payload_check(&tx, r, &decision, plan_id, id)?;
         tx.commit()?;
         Ok(Execution {
             state: "observed".into(),
@@ -236,19 +266,29 @@ impl Archive {
     }
     fn close_payload_check(
         &self,
+        tx: &Transaction<'_>,
         r: &Request,
         decision: &Document,
         plan: Id,
         id: Id,
     ) -> Result<Id> {
+        let saved: Option<String> = tx.query_row(
+            "SELECT closure FROM attempts WHERE id=? AND witness=?",
+            params![r.attempt, id.to_string()],
+            |row| row.get(0),
+        )?;
+        if let Some(closure) = saved {
+            return closure.parse();
+        }
         let head = self.snapshot("local-readback", BTreeSet::new())?;
         let readback = self.read(&head, id, "read")?;
+        ensure!(readback.scope == decision.scope, "wrong readback scope");
         let result = if readback.field::<bool>("passed")? {
             "success"
         } else {
             "inconclusive"
         };
-        self.document(
+        let closure = InventoryReader::materialized(self, &head).deposit_derived(
             &Document::new(
                 Kind::Closure,
                 &r.subject,
@@ -267,8 +307,14 @@ impl Archive {
                     link("occurrence", id),
                 ],
             )?,
-            Id::blob(PUBLIC),
-        )
+            &mut ByteBudget::new(crate::evaluation::default_byte_limit()),
+            None,
+        )?;
+        tx.execute(
+            "UPDATE attempts SET closure=? WHERE id=?",
+            params![closure.to_string(), r.attempt],
+        )?;
+        Ok(closure)
     }
 }
 
@@ -290,8 +336,8 @@ impl Archive {
             "need a question and proposed plans"
         );
         let losses: Vec<Vec<i64>> = question.field("losses")?;
-        let registered_unit = question.fields.get("loss_unit");
-        let registered_objective = question.fields.get("objective");
+        let registered_unit = question.field::<String>("loss_unit")?;
+        let registered_objective = question.field::<String>("objective")?;
         let prior: Vec<u64> = question.field("prior_masses")?;
         let prior_total: i128 = prior.iter().copied().map(i128::from).sum();
         ensure!(prior_total > 0, "no prior mass");
@@ -311,9 +357,7 @@ impl Archive {
                 );
                 ensure!(
                     plan.field::<String>("objective")? == request.objective
-                        && registered_objective.is_none_or(
-                            |objective| objective.as_str() == Some(request.objective.as_str())
-                        )
+                        && registered_objective == request.objective
                         && plan.field::<String>("action_type")? == "observation",
                     "incompatible objective or action"
                 );
@@ -329,10 +373,8 @@ impl Archive {
                     model.loss_unit == request.loss_unit,
                     "incommensurate acquisition cost"
                 );
-                // Earlier questions supplied their unit at selection time. A registered unit
-                // is part of the loss matrix and cannot be overridden by the request.
                 ensure!(
-                    registered_unit.is_none_or(|unit| unit.as_str() == Some(&model.loss_unit)),
+                    registered_unit == model.loss_unit,
                     "loss unit differs from the registered question"
                 );
                 ensure!(model.losses == losses, "different decision problem");
