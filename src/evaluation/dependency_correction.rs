@@ -280,7 +280,7 @@ impl ForwardedCorrections {
         }
         let receipt = argument.one("receipt").ok()?;
         let document = view.doc(receipt, Kind::Assessment).ok()?;
-        let transcript: super::Receipt = document.field("original_transcript").ok()?;
+        let transcript = super::replay::delegated_transcript(document).ok()??;
         if document.one("policy").ok() != Some(view.policy_id)
             || !transcript.horizon_complete
             || transcript.argument_evidence.is_empty()
@@ -361,6 +361,37 @@ pub(crate) struct AdmittedCorrection {
 }
 
 impl AdmittedCorrection {
+    pub(super) fn blocks_use(
+        &self,
+        impact: CorrectionImpact,
+        dependent: Id,
+        premises: &Closure,
+        out: &mut super::Receipt,
+    ) -> bool {
+        let inputs = [self.id, self.signature, dependent];
+        match impact {
+            CorrectionImpact::Outside => return false,
+            CorrectionImpact::Affected => {
+                out.applicable_notices.insert(self.id);
+                out.check(
+                    "input correction applicability",
+                    super::Status::Pass,
+                    "admitted notice overlaps a declared source dependency",
+                    &inputs,
+                );
+            }
+            CorrectionImpact::Open => {
+                out.frontier.extend(premises.frontier.keys());
+                out.unknown(
+                    "input correction applicability",
+                    "declared input coverage cannot exclude this correction",
+                    &inputs,
+                );
+            }
+        }
+        true
+    }
+
     /// Apply the common premises to every alternative and propagate local impacts
     /// only to the cases that use them, including when reviews share ancestry.
     pub(super) fn review_cases(

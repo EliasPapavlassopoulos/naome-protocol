@@ -42,23 +42,14 @@ impl Proposition {
 
     fn from_claim(claim: &Document) -> Result<Self> {
         let domain = claim.field("domain")?;
-        // The original finite-set profile fixed zero and its domain implicitly.
         match claim.field::<String>("predicate")?.as_str() {
             "least-element" => Ok(Self::LeastElement {
                 domain,
-                witness: if claim.fields.contains_key("witness") {
-                    claim.field("witness")?
-                } else {
-                    0
-                },
+                witness: claim.field("witness")?,
             }),
             "covers-domain" => Ok(Self::CoversDomain {
                 domain,
-                restricted_domain: if claim.fields.contains_key("restricted_domain") {
-                    claim.field("restricted_domain")?
-                } else {
-                    FiniteNatSetsContainingZero
-                },
+                restricted_domain: claim.field("restricted_domain")?,
             }),
             _ => bail!("unknown finite-set predicate"),
         }
@@ -81,30 +72,21 @@ impl Proposition {
         }
     }
 
-    fn checked_claim(claim: &Document) -> Result<Self> {
+    pub(super) fn checked_claim(claim: &Document) -> Result<Self> {
         let conclusion = Self::from_claim(claim)?;
         if claim.fields.contains_key("statement") {
             let statement: String = claim.field("statement")?;
-            let short = match &conclusion {
-                Self::LeastElement { witness, .. } => {
-                    format!("{witness} is the least element of every set in the declared domain.")
-                }
-                Self::CoversDomain { domain, .. } => {
-                    format!("The proved domain covers every {}.", domain.set())
-                }
-            };
             ensure!(
-                statement == conclusion.statement() || statement == short,
+                statement == conclusion.statement(),
                 "claim statement differs from the formal proposition"
             );
         }
         Ok(conclusion)
     }
 
-    pub(super) fn check_proof(claim: &Document, proof: &Document) -> Result<Self> {
-        let conclusion = Self::checked_claim(claim)?;
+    pub(super) fn check_proof(self, claim: &Document, proof: &Document) -> Result<Self> {
         ensure!(
-            conclusion == Self::ZERO
+            self == Self::ZERO
                 && proof.field::<String>("kernel")? == "nat-order-zero"
                 && proof.field::<Vec<String>>("steps")?
                     == ["member-zero", "zero-le-every-nat", "least-intro"]
@@ -112,29 +94,30 @@ impl Proposition {
                 && proof.scope == claim.scope,
             "kernel does not derive the claimed proposition"
         );
-        if proof.fields.contains_key("conclusion") {
-            ensure!(
-                proof.field::<Self>("conclusion")? == conclusion,
-                "declared proof conclusion differs from the kernel conclusion"
-            );
-        }
-        Ok(conclusion)
+        ensure!(
+            proof.field::<Self>("conclusion")? == self,
+            "declared proof conclusion differs from the kernel conclusion"
+        );
+        Ok(self)
     }
 
-    pub(super) fn check_domains(claim: &Document, restricted: &Document) -> Result<Self> {
-        let conclusion = Self::checked_claim(claim)?;
+    pub(super) fn check_domains(self, claim: &Document, restricted: &Document) -> Result<Self> {
         ensure!(
-            conclusion
-                == Self::CoversDomain {
-                    domain: NonemptyFiniteNatSets,
-                    restricted_domain: FiniteNatSetsContainingZero
-                }
-                && restricted.subject == claim.subject
+            self == Self::CoversDomain {
+                domain: NonemptyFiniteNatSets,
+                restricted_domain: FiniteNatSetsContainingZero
+            } && restricted.subject == claim.subject
                 && restricted.scope == claim.scope
-                && restricted.field::<Domain>("domain")? == FiniteNatSetsContainingZero,
+                && matches!(
+                    Self::checked_claim(restricted)?,
+                    Self::LeastElement {
+                        domain: FiniteNatSetsContainingZero,
+                        ..
+                    }
+                ),
             "unknown domain inclusion"
         );
-        Ok(conclusion)
+        Ok(self)
     }
 }
 
