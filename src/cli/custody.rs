@@ -104,6 +104,7 @@ pub enum Command {
         output: PathBuf,
     },
     /// Trace declared dependents within a pinned federation specified as [{head,db}].
+    /// An open result gives a reason code, such as budget_exhausted or target_outside_view.
     Review {
         /// JSON federation file, or - for standard input.
         sources: PathBuf,
@@ -114,6 +115,7 @@ pub enum Command {
         #[arg(long)]
         receipt: bool,
         target: Id,
+        /// Total withdrawal checks, membership probes, graph steps and index matches across the federation.
         #[arg(long, default_value_t = 1000)]
         budget: usize,
     },

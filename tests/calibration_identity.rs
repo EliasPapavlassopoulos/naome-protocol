@@ -1,10 +1,11 @@
 #![cfg(feature = "cli")]
 
 use anyhow::{Context, Result};
+use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess, deposit_receipt},
     fixture::{self, put},
-    learning::{Example, LabelStanding, TrainingRequest},
+    learning::{Example, LabelStanding, RejectionCode, TrainingRequest},
     profile::{Kind, Link, PUBLIC, link},
     store::{Archive, Snapshot},
     wire::Id,
@@ -143,7 +144,7 @@ impl Scenario {
                     _ => (),
                 }
             }
-            query.arguments = vec![archive.document(&argument, public)?];
+            query.arguments = archive.document(&argument, public)?.into();
             Ok(query)
         };
         let measured = use_at(local_calibration, 1)?;
@@ -286,7 +287,7 @@ fn admitted_identity_changes_only_the_dependent_in_interval_use() -> Result<()> 
     assert!(current.dependencies.contains(&identity));
     assert!(current.dependencies.contains(&trial.source_original));
     assert!(current.dependencies.contains(&trial.local_original));
-    assert_eq!(current.branches[0]["joint"], json!([150, 200]));
+    assert_eq!(json!(current.branches[0])["joint"], json!([150, 200]));
     assert_eq!(trial.impact(&after)?, [trial.measured.arguments[0]].into());
     assert!(
         !a.impact(&after, trial.correction, 10_000)?
@@ -389,7 +390,12 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
         a.read(&receipt_inventory, receipt_id, "read")?.fields["evaluator"],
         json!("rep-rust-rules")
     );
-    let label = a.label(&receipt_inventory, receipt_id, "synthetic", None, None)?;
+    let label = a.label(
+        &receipt_inventory,
+        receipt_id,
+        "synthetic",
+        LabelSelector::Claim,
+    )?;
     let withdrawal = record(
         a,
         Kind::Notice,
@@ -423,11 +429,19 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
         binary: true,
     };
     let historical = a.training_manifest(&request)?;
-    assert_eq!(historical.included, [label], "{:?}", historical.withheld);
+    assert_eq!(
+        historical.included().collect::<Vec<_>>(),
+        [label],
+        "{:?}",
+        historical.rows
+    );
     request.standing = LabelStanding::Current;
     let current = a.training_manifest(&request)?;
-    assert!(current.included.is_empty());
-    assert!(current.withheld[&label].contains("requires reassessment"));
+    assert!(current.included().next().is_none());
+    assert_eq!(
+        current.rows[0].rejection.as_ref().map(|r| r.code),
+        Some(RejectionCode::ReassessmentRequired)
+    );
     Ok(())
 }
 
@@ -560,7 +574,7 @@ fn foreign_withdrawal_reaches_local_receipt_and_label() -> Result<()> {
     assert_eq!(historical.result, Some(Standing::Supported));
     let receipt = deposit_receipt(archive, &trial.before, &trial.measured, &historical)?;
     let label_horizon = archive.snapshot("deposited local result", [trial.before.id()?].into())?;
-    let label = archive.label(&label_horizon, receipt, "synthetic", None, None)?;
+    let label = archive.label(&label_horizon, receipt, "synthetic", LabelSelector::Claim)?;
     trial.identity(
         trial.local_calibration,
         trial.local_original,
@@ -619,7 +633,7 @@ fn delegate(
         vec![link("claim", query.target), link("receipt", receipt)],
     )?;
     Ok(Query {
-        arguments: vec![argument],
+        arguments: argument.into(),
         ..query.clone()
     })
 }

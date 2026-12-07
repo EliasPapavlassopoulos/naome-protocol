@@ -26,6 +26,7 @@ fn textual_identifiers_accept_only_the_canonical_representation() -> Result<()> 
         format!("1:0:{}", digest.to_ascii_uppercase()),
         format!("1:0:{digest}:"),
         format!("1:0:{}", &digest[..62]),
+        format!("1:0:{digest}00"),
     ] {
         assert!(invalid.parse::<Id>().is_err(), "{invalid}");
     }
@@ -33,10 +34,46 @@ fn textual_identifiers_accept_only_the_canonical_representation() -> Result<()> 
 }
 
 #[test]
+fn logical_parents_require_manifest_ids_even_when_their_history_is_unavailable() -> Result<()> {
+    use naome_protocol::store::{ExchangePage, Manifest, custody::Head};
+
+    let source = Archive::memory()?;
+    let remote = Archive::memory()?.snapshot_id("remote", BTreeSet::new())?;
+    let record = Id::record(b"record class");
+    assert!(source.snapshot_id("sample", [record].into()).is_err());
+    let head = source.snapshot_id("sample", [remote].into())?;
+    let page = source.export_exchange_page(head, None, 1024)?;
+    let mut recipient = Archive::memory()?;
+    let mut wire = serde_json::to_value(&page)?;
+    let mut descriptor: Head = serde_json::from_value(wire["descriptor"].take())?;
+    let mut manifest: Manifest = serde_json::from_value(wire["manifest"].take())?;
+    descriptor.origins = [record].into();
+    manifest.parents = descriptor.origins.clone();
+    manifest.custody = Id::blob(&serde_json::to_vec(&descriptor)?);
+    let invalid = manifest.id()?;
+    assert!(manifest.verify(invalid).is_err());
+    wire["descriptor"] = json!(descriptor);
+    wire["manifest"] = json!(manifest);
+    wire["head"] = json!(invalid);
+    let forged: ExchangePage = serde_json::from_value(wire)?;
+    assert!(
+        recipient
+            .import_pinned_exchange_page(invalid, &forged)
+            .is_err()
+    );
+    assert!(recipient.exchange_import_status(invalid)?.is_none());
+    assert!(recipient.import_pinned_exchange_page(head, &page)?.complete);
+    assert!(recipient.import_pinned_exchange_page(head, &page)?.complete);
+    assert_eq!(recipient.head(head)?.parents, [remote].into());
+    assert!(recipient.head(remote).is_err());
+    Ok(())
+}
+
+#[test]
 fn published_offline_exchange_matches_native_export_and_import() -> Result<()> {
     let example = Bundle::read(&include_bytes!("../spec/examples/exchange.json")[..])?;
     let source = Archive::memory()?;
-    let id = source.blob(b"OK\n", Id::blob(PUBLIC))?;
+    let id = source.blob(b"OK\n", Id::blob(PUBLIC))?.id;
     let head = source.selected_snapshot("bench", BTreeSet::new(), [id].into())?;
     assert_eq!(
         serde_json::to_value(source.export(&head, "read")?)?,
@@ -62,7 +99,7 @@ fn cli_export_preserves_exchange_bytes_and_existing_files() -> Result<()> {
     let db = directory.path().join("source.sqlite");
     let path = directory.path().join("exchange.json");
     let source = Archive::open(&db)?;
-    let id = source.blob(b"OK\n", Id::blob(PUBLIC))?;
+    let id = source.blob(b"OK\n", Id::blob(PUBLIC))?.id;
     let head = source.selected_snapshot("bench", BTreeSet::new(), [id].into())?;
     let example = Bundle::read(&include_bytes!("../spec/examples/exchange.json")[..])?;
     let bytes = serde_json::to_vec(&example)?;
@@ -98,6 +135,23 @@ fn bootstrap_kit_and_published_record_identity() -> Result<()> {
     assert_eq!(cases.len(), 7);
     assert!(cases.iter().all(|c| c.matches));
     assert!(kit::test(kit::bytes(), "untrusted").is_err());
+    for name in ["profile", "public"] {
+        let mut incomplete = package.clone();
+        incomplete[6]
+            .as_array_mut()
+            .unwrap()
+            .retain(|resource| resource[0] != name);
+        let bytes = serde_json::to_vec(&incomplete)?;
+        let pin = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+        let result = kit::test(&bytes, &pin);
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("missing bootstrap")
+        );
+    }
     let r = Record {
         kind: 0,
         profile: format!("1:1:{}", "00".repeat(32)).parse()?,
@@ -120,6 +174,48 @@ fn bootstrap_kit_and_published_record_identity() -> Result<()> {
 }
 
 #[test]
+fn bootstrap_interpretation_checks_which_profiles_the_kit_supplies() -> Result<()> {
+    use naome_protocol::profile::{Document, Kind, MEASUREMENT_PROFILE};
+    use sha2::{Digest, Sha256};
+    let measurement = Document::new(
+        Kind::Occurrence,
+        "dial",
+        "readout",
+        json!({"gauge":"A","positions":[1,2],"mode":"cold","event":4,"unit":"mm","source":"lab"}),
+        vec![],
+    )?
+    .encode(Id::blob(PUBLIC))?;
+    assert_eq!(measurement.profile, Id::blob(MEASUREMENT_PROFILE));
+    for supplied in [false, true] {
+        let mut package: serde_json::Value = serde_json::from_slice(kit::bytes())?;
+        let resources = package[6].as_array_mut().unwrap();
+        resources.push(json!(["reading", hex::encode(measurement.encode())]));
+        if supplied {
+            resources.push(json!(["paired-profile", hex::encode(MEASUREMENT_PROFILE)]));
+            resources.push(json!(["known", hex::encode(b"known-profile")]));
+        }
+        resources.sort_by(|left, right| left[0].as_str().cmp(&right[0].as_str()));
+        let (expected, answer) = if supplied {
+            ("pass", "known")
+        } else {
+            ("unknown", "missing")
+        };
+        package[5].as_array_mut().unwrap().push(json!([
+            "paired",
+            "interpretation",
+            "reading",
+            "base",
+            expected,
+            answer
+        ]));
+        let bytes = serde_json::to_vec(&package)?;
+        let results = kit::test(&bytes, &hex::encode(Sha256::digest(&bytes)))?;
+        assert!(results.iter().all(|result| result.matches));
+    }
+    Ok(())
+}
+
+#[test]
 fn opaque_records_travel_partial_search_reports_frontier_and_withdrawal_survives_reimport()
 -> Result<()> {
     let a = Archive::memory()?;
@@ -134,7 +230,7 @@ fn opaque_records_travel_partial_search_reports_frontier_and_withdrawal_survives
         body: Term::Uint(0),
     };
     let id = a.record(&r)?;
-    let blob = a.blob(b"retirable", public)?;
+    let blob = a.blob(b"retirable", public)?.id;
     let s = a.snapshot("archive", BTreeSet::new())?;
     let bundle = a.export(&s, "read")?;
     b.import_trusted_bundle(&bundle)?;
@@ -197,8 +293,8 @@ fn offline_selection_and_exchange_support_payloads_above_the_network_limit() -> 
     let source = Archive::memory()?;
     let public = Id::blob(PUBLIC);
     let bytes = vec![1; MAX_MEMBER_BYTES + 1];
-    let selected = source.blob(&bytes, public)?;
-    let unrelated = source.blob(b"unrelated", public)?;
+    let selected = source.blob(&bytes, public)?.id;
+    let unrelated = source.blob(b"unrelated", public)?.id;
     let snapshot = source.selected_snapshot("offline", BTreeSet::new(), [selected].into())?;
     assert!(!snapshot.objects.contains(&unrelated));
 
@@ -220,9 +316,11 @@ fn offline_selection_and_exchange_support_payloads_above_the_network_limit() -> 
 fn streaming_exchange_preserves_identity_omissions_and_atomic_import() -> Result<()> {
     let source = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let private = source.blob(br#"{"purposes":["custody"],"version":1}"#, public)?;
-    let withheld = source.blob(b"withheld content", private)?;
-    let payload = source.blob(b"permitted content", public)?;
+    let private = source
+        .blob(br#"{"purposes":["custody"],"version":1}"#, public)?
+        .id;
+    let withheld = source.blob(b"withheld content", private)?.id;
+    let payload = source.blob(b"permitted content", public)?.id;
     let snapshot = source.snapshot("streaming", BTreeSet::new())?;
     let mut stream = Vec::new();
     let count = source.export_stream(&snapshot, "read", &mut stream)?;

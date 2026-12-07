@@ -1,10 +1,11 @@
 #![cfg(feature = "cli")]
 
 use anyhow::Result;
+use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
     evaluation::{self, Query, Standing},
     fixture::{self, put},
-    learning::{Example, TrainingRequest},
+    learning::{Example, RejectionCode, TrainingRequest},
     profile::{Document, Kind, PUBLIC, READ_ONLY, link},
     store::Archive,
     wire::{Id, Record},
@@ -46,12 +47,15 @@ fn learning_cutoff_permissions_independence_and_false_labels() -> Result<()> {
         binary: true,
     };
     let m = a.training_manifest(&req)?;
-    assert!(m.included.is_empty());
-    assert_eq!(m.withheld.len(), 3);
-    for label in &i.labels[..2] {
+    assert!(m.included().next().is_none());
+    assert_eq!(
+        m.rows.iter().filter(|row| row.rejection.is_some()).count(),
+        3
+    );
+    for row in &m.rows[..2] {
         assert_eq!(
-            m.withheld[label],
-            "shared ancestor crosses declared partitions"
+            row.rejection.as_ref().map(|r| r.code),
+            Some(RejectionCode::PartitionConflict)
         );
     }
     let mut d = a.read(&s, i.labels[0], "read")?;
@@ -76,7 +80,7 @@ fn learning_cutoff_permissions_independence_and_false_labels() -> Result<()> {
         ],
         ..req
     };
-    assert!(a.training_manifest(&req)?.included.is_empty());
+    assert!(a.training_manifest(&req)?.included().next().is_none());
     assert!(a.export(&a.head(head)?, "train")?.omitted.contains(&sealed));
     Ok(())
 }
@@ -129,16 +133,16 @@ fn cross_partition_exclusions_are_symmetric_and_ignore_ineligible_rows() -> Resu
                 binary: true,
             };
             let split = db.training_manifest(&request)?;
-            assert_eq!(split.included, [case.labels[2]]);
+            assert_eq!(split.included().collect::<Vec<_>>(), [case.labels[2]]);
             assert_eq!(split.rows.len(), order.len());
             for (row, index) in split.rows.iter().zip(order) {
                 assert_eq!(row.label, candidates[index].label);
                 assert_eq!(
-                    row.rejection.as_deref(),
+                    row.rejection.as_ref().map(|r| r.code),
                     match index {
-                        0 | 1 => Some("shared ancestor crosses declared partitions"),
+                        0 | 1 => Some(RejectionCode::PartitionConflict),
                         2 => None,
-                        _ => Some("expected label"),
+                        _ => Some(RejectionCode::InvalidExample),
                     }
                 );
             }
@@ -160,12 +164,14 @@ fn issuing_a_label_replays_the_original_evidence_on_each_peer() -> Result<()> {
     let trial = fixture::seed(&sender)?;
     let original = sender.head(trial.s0)?;
     let mut query = trial.queries[2].clone();
-    let source = sender.blob(b"archived measurement log", Id::blob(PUBLIC))?;
+    let source = sender
+        .blob(b"archived measurement log", Id::blob(PUBLIC))?
+        .id;
     let mut argument = sender.read(&original, query.arguments[0], "read")?;
     argument.inputs.push(link("evidence", source));
     let id = sender.document(&argument, Id::blob(PUBLIC))?;
     fixture::sign(&sender, id, &argument.scope, "data-origin", 7)?;
-    query.arguments = vec![id];
+    query.arguments = id.into();
     let measured = sender.snapshot_id("measured", [trial.s0].into())?;
     let (receipt, _) = sender.assess_and_deposit(measured, &query)?;
     let publication = sender.snapshot("issued", [measured].into())?;
@@ -175,12 +181,12 @@ fn issuing_a_label_replays_the_original_evidence_on_each_peer() -> Result<()> {
     for peer in [&sender, &receiver] {
         let view = peer.head(head)?;
         assert!(peer.replay_assessment(&view, receipt)?.matches);
-        labels.insert(peer.label(&view, receipt, "synthetic", None, None)?);
+        labels.insert(peer.label(&view, receipt, "synthetic", LabelSelector::Claim)?);
         peer.withdraw(source)?;
         assert!(!peer.replay_assessment(&view, receipt)?.matches);
         let before = peer.snapshot_id("after withdrawal", [head].into())?;
         let error = peer
-            .label(&view, receipt, "synthetic", None, None)
+            .label(&view, receipt, "synthetic", LabelSelector::Claim)
             .unwrap_err();
         assert!(error.to_string().contains("do not replay"));
         assert_eq!(peer.snapshot_id("after withdrawal", [head].into())?, before);
@@ -204,8 +210,7 @@ fn issuing_a_label_bounds_origin_discovery_on_local_and_imported_heads() -> Resu
         &unindexed.head(small.id()?)?,
         receipt,
         "synthetic",
-        None,
-        None,
+        LabelSelector::Claim,
     )?;
 
     for sequence in 0..48 {
@@ -222,7 +227,7 @@ fn issuing_a_label_bounds_origin_discovery_on_local_and_imported_heads() -> Resu
     let head = large.id()?;
     assert!(!large.objects.contains(&expected));
     assert_eq!(
-        source.label(&large, receipt, "synthetic", None, None)?,
+        source.label(&large, receipt, "synthetic", LabelSelector::Claim)?,
         expected
     );
 
@@ -231,7 +236,7 @@ fn issuing_a_label_bounds_origin_discovery_on_local_and_imported_heads() -> Resu
     let received = receiver.head(head)?;
     let before = receiver.snapshot_id("origin lookup", [head].into())?;
     let error = receiver
-        .label(&received, receipt, "synthetic", None, None)
+        .label(&received, receipt, "synthetic", LabelSelector::Claim)
         .unwrap_err();
     assert!(error.to_string().contains("budget exhausted"), "{error}");
     assert_eq!(
@@ -242,7 +247,7 @@ fn issuing_a_label_bounds_origin_discovery_on_local_and_imported_heads() -> Resu
     let page = source.export_exchange_page(head, None, 1024)?;
     assert!(receiver.import_pinned_exchange_page(head, &page)?.complete);
     assert_eq!(
-        receiver.label(&received, receipt, "synthetic", None, None)?,
+        receiver.label(&received, receipt, "synthetic", LabelSelector::Claim)?,
         expected
     );
     Ok(())
@@ -299,7 +304,7 @@ fn origin_budget_counts_only_candidates_examined_before_the_witness() -> Result<
         );
         for peer in [&source, &receiver] {
             let view = peer.head(head.id()?)?;
-            let result = peer.label(&view, receipt, "synthetic", None, None);
+            let result = peer.label(&view, receipt, "synthetic", LabelSelector::Claim);
             if exhausted {
                 assert_eq!(
                     result.unwrap_err().to_string(),
@@ -330,7 +335,11 @@ fn only_the_current_evaluator_can_replay_reassess_or_label_receipts() -> Result<
     let head = archive.snapshot("received", [case.published].into())?;
     assert!(archive.replay_local_assessment(id).is_err());
     assert!(archive.reassess(head.id()?, id, &[], None).is_err());
-    assert!(archive.label(&head, id, "synthetic", None, None).is_err());
+    assert!(
+        archive
+            .label(&head, id, "synthetic", LabelSelector::Claim)
+            .is_err()
+    );
     assert!(archive.replay_local_assessment(case.receipts[2])?.matches);
     Ok(())
 }
@@ -381,7 +390,7 @@ fn training_reuses_inventories_without_widening_query_budgets() -> Result<()> {
     let assessed = archive.snapshot("assessed", [case.published].into())?;
     let labels = receipts
         .into_iter()
-        .map(|id| archive.label(&assessed, id, "synthetic", None, None))
+        .map(|id| archive.label(&assessed, id, "synthetic", LabelSelector::Claim))
         .collect::<Result<Vec<_>>>()?;
     // The original cut has room for both the scan and grant reads. The later
     // review must still pay for the new evidence even with a warm replay cache.
@@ -413,15 +422,21 @@ fn training_reuses_inventories_without_widening_query_budgets() -> Result<()> {
         binary: true,
     };
     let current = archive.training_manifest(&request)?;
-    assert_eq!(current.included, labels[..1]);
-    for label in &labels[1..] {
+    assert_eq!(current.included().collect::<Vec<_>>(), labels[..1]);
+    for row in &current.rows[1..] {
         assert_eq!(
-            current.withheld[label],
-            "label requires reassessment at the requested notice horizon"
+            row.rejection.as_ref().map(|r| r.code),
+            Some(RejectionCode::ReassessmentRequired)
         );
     }
     request.standing = naome_protocol::learning::LabelStanding::Historical;
-    assert_eq!(archive.training_manifest(&request)?.included, labels);
+    assert_eq!(
+        archive
+            .training_manifest(&request)?
+            .included()
+            .collect::<Vec<_>>(),
+        labels
+    );
     Ok(())
 }
 
@@ -449,7 +464,7 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
     )?;
     let candidate = put(
         Kind::Model,
-        json!({"controller":"candidate owner"}),
+        json!({"controller":hex::encode_upper(fixture::fixture_key(22).verifying_key().to_bytes())}),
         vec![link("parent", parent), link("training", training)],
     )?;
     let plan = put(
@@ -493,11 +508,29 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
             observation,
             signature: sig,
         };
+        let candidate_key = fixture::fixture_key(22);
+        let same_controller =
+            fixture::sign(&a, observation, "held-out trial", "trial-controller", 22)?;
+        let same_controller_head = a.snapshot("same controller", [head.id()?].into())?;
+        let same_controller_request = Adoption {
+            signature: same_controller,
+            ..request
+        };
+        assert_eq!(
+            a.adoption(
+                &same_controller_head,
+                &same_controller_request,
+                &[candidate_key.verifying_key().into()].into()
+            )
+            .unwrap_err()
+            .to_string(),
+            "independent trial control not established"
+        );
         let result = a.adoption(
             &head,
             &request,
-            &[hex::encode(
-                fixture::fixture_key(21).verifying_key().to_bytes(),
+            &[naome_protocol::profile::PublicKey::from(
+                fixture::fixture_key(21).verifying_key(),
             )]
             .into(),
         );
@@ -515,8 +548,8 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
             let published = a.snapshot("trial decisions", [issued.id()?].into())?;
             let mut receiver = Archive::memory()?;
             receiver.import_trusted_bundle(&a.export(&published, "read")?)?;
-            let admitted = [hex::encode(
-                fixture::fixture_key(21).verifying_key().to_bytes(),
+            let admitted = [naome_protocol::profile::PublicKey::from(
+                fixture::fixture_key(21).verifying_key(),
             )]
             .into();
             for peer in [&a, &receiver] {
@@ -557,7 +590,7 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
         .read(&original, i.queries[2].arguments[0], "read")?
         .one("plan")?;
     assert!(
-        a.label(&original, i.receipts[2], "observed", None, None)
+        a.label(&original, i.receipts[2], "observed", LabelSelector::Claim)
             .is_err()
     );
 
@@ -580,15 +613,49 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
         binary: true,
     };
     let split = a.training_manifest(&req)?;
-    assert!(split.included.is_empty());
-    assert!(split.withheld[&i.labels[2]].contains("crosses declared partitions"));
+    assert!(split.included().next().is_none());
+    assert_eq!(
+        split.rows[0].rejection.as_ref().map(|r| r.code),
+        Some(RejectionCode::PartitionConflict)
+    );
     req.examples[1].partition = "train".into();
     let repeated = a.training_manifest(&req)?;
-    assert_eq!(repeated.included, [i.labels[2]]);
+    assert_eq!(repeated.included().collect::<Vec<_>>(), [i.labels[2]]);
     assert_eq!(
-        repeated.rows[1].rejection.as_deref(),
-        Some("duplicate training example")
+        repeated.rows[1].rejection.as_ref().map(|r| r.code),
+        Some(RejectionCode::DuplicateExample)
     );
+
+    req.examples.push(Example {
+        label: i.labels[2],
+        features: vec![],
+        partition: "train".into(),
+    });
+    let mut invalid_pair = req.clone();
+    invalid_pair.examples = vec![req.examples[2].clone(); 2];
+    let invalid_rows = a.training_manifest(&invalid_pair)?.rows;
+    assert_eq!(invalid_rows.len(), 2);
+    assert!(
+        invalid_rows.iter().all(
+            |row| row.rejection.as_ref().map(|r| r.code) == Some(RejectionCode::InvalidExample)
+        )
+    );
+
+    let review = a.review_releases(&req)?;
+    let issued = a.snapshot("review audit", [review.review_horizon].into())?;
+    let audit = a.read(&issued, review.review_receipt, "read")?;
+    let rows = &audit.fields["rows"];
+    assert_eq!(*rows, serde_json::to_value(&review.extraction.rows)?);
+    assert_eq!(rows[0], json!({"label":i.labels[2]}));
+    assert_eq!(rows[1]["rejection"]["code"], "duplicate_example");
+    assert_eq!(rows[2]["rejection"]["code"], "invalid_example");
+    let rejected: Vec<_> = audit
+        .inputs
+        .iter()
+        .filter(|e| e.role == "withheld-label")
+        .map(|edge| (edge.target, edge.qualifier.as_str()))
+        .collect();
+    assert_eq!(rejected, [(i.labels[2], "1"), (i.labels[2], "2")]);
 
     let mut incorrect = a.read(&original, i.labels[2], "read")?;
     incorrect.fields.insert("origin".into(), json!("observed"));
@@ -599,27 +666,45 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
         label: incorrect_id,
         partition: "train".into(),
     }];
-    assert!(a.training_manifest(&req)?.withheld[&incorrect_id].contains("declared origin"));
+    assert_eq!(
+        a.training_manifest(&req)?.rows[0]
+            .rejection
+            .as_ref()
+            .map(|r| r.code),
+        Some(RejectionCode::OriginUnverified)
+    );
 
     let notice = fixture::notice(&a, i.calibration, 80, 1)?;
     let corrected = a.snapshot("corrected", [i.published].into())?;
     req.label_head = corrected.id()?;
     req.examples[0].label = i.labels[2];
-    assert!(a.training_manifest(&req)?.withheld[&i.labels[2]].contains("reassessment"));
+    assert_eq!(
+        a.training_manifest(&req)?.rows[0]
+            .rejection
+            .as_ref()
+            .map(|r| r.code),
+        Some(RejectionCode::ReassessmentRequired)
+    );
     req.standing = LabelStanding::Historical;
-    assert_eq!(a.training_manifest(&req)?.included, vec![i.labels[2]]);
+    assert_eq!(
+        a.training_manifest(&req)?.included().collect::<Vec<_>>(),
+        vec![i.labels[2]]
+    );
     let rec = evaluation::assess(&a, &corrected, &i.queries[2])?;
     assert!(rec.applicable_notices.contains(&notice));
     assert_eq!(rec.result, Some(Standing::Refuted));
     let received = evaluation::deposit_receipt(&a, &corrected, &i.queries[2], &rec)?;
     let assessed = a.snapshot("corrected receipt", [corrected.id()?].into())?;
-    let label = a.label(&assessed, received, "synthetic", None, None)?;
+    let label = a.label(&assessed, received, "synthetic", LabelSelector::Claim)?;
     req.label_head = a
         .snapshot("corrected label", [assessed.id()?].into())?
         .id()?;
     req.standing = LabelStanding::Current;
     req.examples[0].label = label;
-    assert_eq!(a.training_manifest(&req)?.included, vec![label]);
+    assert_eq!(
+        a.training_manifest(&req)?.included().collect::<Vec<_>>(),
+        vec![label]
+    );
     Ok(())
 }
 
@@ -652,8 +737,10 @@ fn check_outcome_cutoff(
     if let OutcomeStorage::JsonChunks { raw_suffix, .. } = storage {
         raw_bytes.extend_from_slice(raw_suffix);
     }
-    let raw_id = archive.blob(&raw_bytes, Id::blob(PUBLIC))?;
-    let baseline = archive.blob(b"shared pre-outcome baseline", Id::blob(PUBLIC))?;
+    let raw_id = archive.blob(&raw_bytes, Id::blob(PUBLIC))?.id;
+    let baseline = archive
+        .blob(b"shared pre-outcome baseline", Id::blob(PUBLIC))?
+        .id;
     let before = archive.head(data.feature_cutoff)?;
     let mut members = before.objects.clone();
     members.insert(baseline);
@@ -665,7 +752,11 @@ fn check_outcome_cutoff(
             ..
         } => {
             if !early {
-                members.insert(archive.blob(b"{\"unrelated\":true}\r\n", Id::blob(PUBLIC))?);
+                members.insert(
+                    archive
+                        .blob(b"{\"unrelated\":true}\r\n", Id::blob(PUBLIC))?
+                        .id,
+                );
             }
             let bytes = [chunk_prefix, raw.as_slice()].concat();
             let captured = archive.capture(
@@ -739,13 +830,13 @@ fn check_outcome_cutoff(
     }
     let revised = archive.document(&argument, Id::blob(PUBLIC))?;
     fixture::sign(&archive, revised, &release.scope, "data-origin", 7)?;
-    q.arguments = vec![revised];
+    q.arguments = revised.into();
     let horizon = archive.snapshot("assessment", [data.s0].into())?;
     let receipt = evaluation::assess(&archive, &horizon, &q)?;
     assert_eq!(receipt.result, Some(Standing::Supported));
     let receipt_id = evaluation::deposit_receipt(&archive, &horizon, &q, &receipt)?;
     let receipts = archive.snapshot("receipts", [horizon.id()?].into())?;
-    let label = archive.label(&receipts, receipt_id, "synthetic", None, None)?;
+    let label = archive.label(&receipts, receipt_id, "synthetic", LabelSelector::Claim)?;
     let labeled = archive.snapshot("labeled", [receipts.id()?].into())?;
     let result = archive.training_manifest(&TrainingRequest {
         feature_cutoff: cutoff,
@@ -767,17 +858,17 @@ fn check_outcome_cutoff(
         }],
     })?;
     if early || use_outcome_feature {
-        assert!(result.included.is_empty());
+        assert!(result.included().next().is_none());
         assert_eq!(
-            result.withheld[&label],
+            result.rows[0].rejection.as_ref().unwrap().code,
             if early {
-                "outcome evidence visible at the feature cutoff"
+                RejectionCode::OutcomeExposed
             } else {
-                "unavailable, late, or prohibited training input"
+                RejectionCode::InputUnavailable
             }
         );
     } else {
-        assert_eq!(result.included, [label]);
+        assert_eq!(result.included().collect::<Vec<_>>(), [label]);
     }
     Ok(())
 }
@@ -843,13 +934,13 @@ fn prospective_training_requires_an_admitted_witness_and_concealed_outcomes() ->
         arg.inputs.push(link("release", witness));
         let revised = a.document(&arg, Id::blob(PUBLIC))?;
         fixture::sign(&a, revised, &release.scope, "data-origin", 7)?;
-        q.arguments = vec![revised];
+        q.arguments = revised.into();
         let horizon = a.snapshot("assessment", [i.s0].into())?;
         let receipt = evaluation::assess(&a, &horizon, &q)?;
         assert_eq!(receipt.result, Some(Standing::Supported));
         let receipt_id = evaluation::deposit_receipt(&a, &horizon, &q, &receipt)?;
         let receipts = a.snapshot("receipts", [horizon.id()?].into())?;
-        let label = a.label(&receipts, receipt_id, "synthetic", None, None)?;
+        let label = a.label(&receipts, receipt_id, "synthetic", LabelSelector::Claim)?;
         let labeled = a.snapshot("labeled", [receipts.id()?].into())?;
         let req = TrainingRequest {
             feature_cutoff: cutoff,
@@ -867,13 +958,13 @@ fn prospective_training_requires_an_admitted_witness_and_concealed_outcomes() ->
             }],
         };
         let result = a.training_manifest(&req)?;
-        assert!(result.included.is_empty());
+        assert!(result.included().next().is_none());
         assert_eq!(
-            result.withheld[&label],
+            result.rows[0].rejection.as_ref().unwrap().code,
             if signed {
-                "outcome evidence visible at the feature cutoff"
+                RejectionCode::OutcomeExposed
             } else {
-                "no admitted release signature at the receipt horizon"
+                RejectionCode::ReleaseUnverified
             }
         );
         let manifest = a.read(
@@ -909,13 +1000,15 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
     let public = Id::blob(PUBLIC);
     let read_only = Id::blob(READ_ONLY);
     let grant = |project: &str, start: u64, end: u64| {
-        common.blob(
-            &serde_json::to_vec(&json!({
-                "version":1,"purposes":["read","train"],
-                "training":{"project":project,"not_before":start,"expires":end}
-            }))?,
-            public,
-        )
+        common
+            .blob(
+                &serde_json::to_vec(&json!({
+                    "version":1,"purposes":["read","train"],
+                    "training":{"project":project,"not_before":start,"expires":end}
+                }))?,
+                public,
+            )
+            .map(|deposit| deposit.id)
     };
     let optics = grant("optics", 1, u64::MAX)?;
     let second_interval = grant("optics", 2, u64::MAX - 1)?;
@@ -970,7 +1063,7 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
     for (name, source_grant, observation_grant, expected) in cases {
         let mut sender = Archive::memory()?;
         sender.import_trusted_bundle(&shared)?;
-        let source = sender.blob(name.as_bytes(), source_grant)?;
+        let source = sender.blob(name.as_bytes(), source_grant)?.id;
         let outcome = sender.document(
             &Document::new(
                 Kind::Occurrence,
@@ -1003,14 +1096,14 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
         let (forwarded, _) = sender.assess_and_deposit(
             sender.snapshot_id("signed", Default::default())?,
             &Query {
-                arguments: vec![forward],
+                arguments: forward.into(),
                 ..query
             },
         )?;
         let assessed = sender.snapshot("assessments", Default::default())?;
         let mut records = Vec::new();
         for receipt in [direct, forwarded] {
-            let label = sender.label(&assessed, receipt, "synthetic", None, None)?;
+            let label = sender.label(&assessed, receipt, "synthetic", LabelSelector::Claim)?;
             records.push((receipt, label));
         }
         let published = sender.snapshot("publication", Default::default())?;
@@ -1054,9 +1147,12 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
             }))?,
             unrestricted,
         )
+        .map(|deposit| deposit.id)
     };
-    let restricted = a.blob(b"synthetic baseline, one participant", grant(u64::MAX)?)?;
-    let expired = a.blob(b"expired baseline", grant(1)?)?;
+    let restricted = a
+        .blob(b"synthetic baseline, one participant", grant(u64::MAX)?)?
+        .id;
+    let expired = a.blob(b"expired baseline", grant(1)?)?.id;
     let keys = |n| hex::encode(fixture::fixture_key(n).verifying_key().to_bytes());
     let policy = put(
         &a,
@@ -1067,7 +1163,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         vec![],
     )?;
     let ready = a.snapshot("features", BTreeSet::new())?;
-    let before = a.blob(&ready.manifest().bytes()?, unrestricted)?;
+    let before = a.blob(&ready.manifest().bytes()?, unrestricted)?.id;
     let cases = [
         (
             "clinical",
@@ -1115,7 +1211,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         let mut sources = vec![link("target-profile", profile)];
         if *subject == "textual" {
             for (witness, bytes) in [("A", b"transcript A"), ("B", b"transcript B")] {
-                let mut source = link("variant-source", a.blob(bytes, unrestricted)?);
+                let mut source = link("variant-source", a.blob(bytes, unrestricted)?.id);
                 source.qualifier = witness.into();
                 sources.push(source);
             }
@@ -1141,7 +1237,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         queries.push(Query {
             target: claim,
             policy,
-            arguments: vec![argument],
+            arguments: argument.into(),
             budget: 1000,
             byte_limit: 1_048_576,
             previous_receipts: vec![],
@@ -1162,22 +1258,22 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         }
         let query = q.clone();
         let receipt = evaluation::assess(&b, &imported, &query)?;
-        assert_eq!(receipt.branches[0]["training_target"], expected);
+        assert_eq!(json!(receipt.branches[0])["training_target"], expected);
         assert_eq!(receipt.result, Some(Standing::Supported));
         let id = evaluation::deposit_receipt(&b, &imported, &query, &receipt)?;
         let head = b.snapshot("typed receipts", [source.id()?].into())?;
-        let label = b.label(&head, id, "synthetic", None, None)?;
+        let label = b.label(&head, id, "synthetic", LabelSelector::Claim)?;
         let labeled = b.snapshot("typed labels", [head.id()?].into())?;
         assert_eq!(b.read(&labeled, label, "read")?.fields["value"], expected);
         let forward = forward_outcome(&b, subject, query.target, id)?;
         let signed = b.snapshot("signed typed outcome", [labeled.id()?].into())?;
         let forwarded_query = Query {
-            arguments: vec![forward],
+            arguments: forward.into(),
             ..query
         };
         let (receipt_id, _) = b.assess_and_deposit(signed.id()?, &forwarded_query)?;
         let observed = b.snapshot("forwarded typed outcome", [signed.id()?].into())?;
-        let label = b.label(&observed, receipt_id, "synthetic", None, None)?;
+        let label = b.label(&observed, receipt_id, "synthetic", LabelSelector::Claim)?;
         let labels = b.snapshot("forwarded label", [observed.id()?].into())?;
         assert_eq!(b.read(&labels, label, "read")?.fields["value"], expected);
         examples.push(Example {
@@ -1198,15 +1294,15 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         independent_roles: BTreeSet::new(),
         binary: false,
     };
-    assert_eq!(b.training_manifest(&req)?.included.len(), 4);
+    assert_eq!(b.training_manifest(&req)?.included().count(), 4);
     req.binary = true;
-    assert!(b.training_manifest(&req)?.included.is_empty());
+    assert!(b.training_manifest(&req)?.included().next().is_none());
     req.binary = false;
     req.project = Some("different-study".into());
-    assert!(b.training_manifest(&req)?.included.is_empty());
+    assert!(b.training_manifest(&req)?.included().next().is_none());
     req.project = Some("methods-study".into());
     req.examples[0].features = vec![expired];
-    assert_eq!(b.training_manifest(&req)?.included.len(), 3);
+    assert_eq!(b.training_manifest(&req)?.included().count(), 3);
     assert!(b.export(&head, "train")?.omitted.contains(&restricted));
     let query = &queries[1];
     let original_argument = a.read(&source, query.arguments[0], "read")?;
@@ -1229,7 +1325,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
             &head,
             &Query {
                 target,
-                arguments: vec![arg],
+                arguments: arg.into(),
                 ..query.clone()
             },
         )?;
@@ -1252,7 +1348,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         &a,
         &a.snapshot("mismatched semantics", [source.id()?].into())?,
         &Query {
-            arguments: vec![mismatch],
+            arguments: mismatch.into(),
             ..query.clone()
         },
     )?;
@@ -1319,7 +1415,8 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
                                 _ => witness.as_bytes(),
                             },
                             Id::blob(PUBLIC),
-                        )?,
+                        )?
+                        .id,
                     );
                     source.qualifier = witness.into();
                     inputs.push(source);
@@ -1386,7 +1483,7 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
             let (id, receipt) = db.assess_and_deposit(head.id()?, &q)?;
             assert_eq!(receipt.result, Some(Standing::Supported));
             let observed = db.snapshot("assessed", [head.id()?].into())?;
-            let label = db.label(&observed, id, "synthetic", None, None)?;
+            let label = db.label(&observed, id, "synthetic", LabelSelector::Claim)?;
             let labeled = db.snapshot("label", [observed.id()?].into())?;
             assert_eq!(
                 db.read(&labeled, label, "read")?.fields["value"],
@@ -1395,7 +1492,7 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
         }
         // A separate argument can dispute the claim itself while the attested measurement
         // remains available in the signed transcript after successive forwards.
-        let note = db.blob(b"instrument challenge", Id::blob(PUBLIC))?;
+        let note = db.blob(b"instrument challenge", Id::blob(PUBLIC))?.id;
         let horizon = db.snapshot("independent assessment", Default::default())?;
         let attestation = put(
             &db,
@@ -1419,7 +1516,7 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
         let (_, receipt) = db.assess_and_deposit(head, &q)?;
         assert_eq!(receipt.result, Some(Standing::Contested));
         assert_eq!(
-            receipt.branches[0]["training_target"],
+            json!(receipt.branches[0])["training_target"],
             bound(target(995, 3))
         );
 
@@ -1429,7 +1526,7 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
             json!({"target":claim,"policy":policy,"arguments":[first],"budget":1000}),
         )?;
         let mut changed = evaluation::assess(&db, &head, &q)?;
-        changed.branches[0]["training_target"] = target(993, 3);
+        changed.branches[0] = serde_json::from_value(json!({"training_target":target(993, 3)}))?;
         assert!(evaluation::deposit_receipt(&db, &head, &q, &changed).is_err());
         // A received assessment may still contain a value issued by an older writer.
         let (valid_id, _) = db.assess_and_deposit(head.id()?, &q)?;
@@ -1444,7 +1541,7 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
             &db,
             &signed,
             &Query {
-                arguments: vec![tampered],
+                arguments: tampered.into(),
                 ..q
             },
         )?;
@@ -1466,12 +1563,12 @@ fn replica_review_admits_only_members_authorized_by_a_selected_source() -> Resul
     let bytes = b"independent bytes with a conflicting access grant";
     let labels = archive.snapshot_id("local labels", Default::default())?;
     let source = Archive::memory()?;
-    let member = source.blob(bytes, Id::blob(READ_ONLY))?;
+    let member = source.blob(bytes, Id::blob(READ_ONLY))?.id;
     let remote = source.snapshot_id("peer custody", Default::default())?;
     let full = source.export_exchange_page(remote, None, 64)?;
     source.withdraw(member)?;
     let omitted = source.export_exchange_page(remote, None, 64)?;
-    assert_eq!(archive.blob(bytes, public)?, member);
+    assert_eq!(archive.blob(bytes, public)?.id, member);
     assert!(
         archive
             .import_pinned_exchange_page(remote, &omitted)?
@@ -1519,7 +1616,7 @@ fn replica_review_preserves_all_origins_beyond_one_manifest() -> Result<()> {
     let mut origins = BTreeSet::from([labels.id()?]);
     let mut members = labels.objects.clone();
     for n in 0..MAX_MANIFEST_PARENTS {
-        let member = a.blob(&n.to_be_bytes(), public)?;
+        let member = a.blob(&n.to_be_bytes(), public)?.id;
         let release = a.selected_snapshot("peer", Default::default(), [member].into())?;
         a.release(release.id()?)?;
         origins.insert(release.id()?);
@@ -1583,8 +1680,8 @@ fn adoption_checks_each_protected_tasks_declared_roles_at_precommitment() -> Res
     let missing_ancestor = model(vec![link("training", empty), link("parent", undocumented)])?;
     let clean_ancestor = model(vec![link("training", empty), link("parent", parent)])?;
     let protected = put(Kind::Manifest, json!({}), vec![link("task", task)])?;
-    let keys = [hex::encode(
-        fixture::fixture_key(21).verifying_key().to_bytes(),
+    let keys = [naome_protocol::profile::PublicKey::from(
+        fixture::fixture_key(21).verifying_key(),
     )]
     .into();
     let ancestral_training = put(Kind::Manifest, json!({}), vec![link("example", observed)])?;
@@ -1806,7 +1903,7 @@ fn a_profiled_outcome_only_supports_the_proposition_shown_for_the_claim() -> Res
         assert!(r.horizon_complete);
         assert_eq!(r.result, Some(standing));
         let logged = db.snapshot("assessment", [cut.id()?].into())?;
-        let label = db.label(&logged, receipt, "synthetic", None, None)?;
+        let label = db.label(&logged, receipt, "synthetic", LabelSelector::Claim)?;
         let published = db.snapshot("outcome release", [logged.id()?].into())?;
         let mut peer = Archive::memory()?;
         peer.import_trusted_bundle(&db.export(&published, "read")?)?;
@@ -1849,7 +1946,7 @@ fn a_profiled_outcome_only_supports_the_proposition_shown_for_the_claim() -> Res
                 &peer,
                 &later,
                 &Query {
-                    arguments: vec![delegated],
+                    arguments: delegated.into(),
                     ..q
                 },
             )?;

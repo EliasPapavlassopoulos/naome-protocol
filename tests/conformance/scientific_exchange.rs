@@ -1,4 +1,5 @@
 use super::*;
+use naome_protocol::learning::LabelSelector;
 use naome_protocol::{evaluation::Receipt, investigation::Selection, store::Snapshot};
 
 fn query(claim: Id, argument: Id, policy: Id) -> Result<Query> {
@@ -135,9 +136,9 @@ fn crevasse_opening_uses_the_report_for_the_measured_calibration() -> Result<()>
             "{notice_bias:?}, {report_asset:?}"
         );
         match expected {
-            Supported => assert_eq!(receipt.branches[0]["joint"], json!([125, 133])),
+            Supported => assert_eq!(json!(receipt.branches[0])["joint"], json!([125, 133])),
             Refuted => {
-                assert_eq!(receipt.branches[0]["joint"], json!([85, 93]));
+                assert_eq!(json!(receipt.branches[0])["joint"], json!([85, 93]));
                 assert_eq!(receipt.applicable_notices, notice.into_iter().collect());
             }
             _ => {
@@ -227,14 +228,14 @@ fn phonetic_pitch_claims_display_and_label_the_checked_direction() -> Result<()>
                 .iter()
                 .any(|edge| edge.role == "claim" && edge.target == claim)
         );
-        let label = peer.label(&assessed, id, "synthetic", None, None)?;
+        let label = peer.label(&assessed, id, "synthetic", LabelSelector::Claim)?;
         let labeled = peer.snapshot("labeled", [assessed.id()?].into())?;
         assert_eq!(
             peer.read(&labeled, label, "read")?.fields["value"],
             json!(expected)
         );
         if expected != Unresolved {
-            assert_eq!(receipt.branches, vec![json!({"raw_difference":"20"})]);
+            assert_eq!(json!(receipt.branches), json!([{"raw_difference":"20"}]));
         }
     }
     Ok(())
@@ -280,22 +281,38 @@ fn observing_nights_are_valued_for_the_registered_objective() -> Result<()> {
             assert!(peer.select(&peer.head(imported)?, &request).is_err());
             continue;
         }
+        if registered != Some(requested) {
+            for (archive, snapshot) in [(&db, &head), (&peer, &peer.head(imported)?)] {
+                let error = archive.select(snapshot, &request).unwrap_err();
+                assert_eq!(
+                    error.downcast_ref(),
+                    Some(&naome_protocol::investigation::SelectionRequestMismatch::Objective)
+                );
+            }
+            continue;
+        }
         let decision = db.select(&head, &request)?;
         assert_eq!(peer.select(&peer.head(imported)?, &request)?, decision);
         let published = peer.snapshot("selected", [imported].into())?;
         let report = peer.read(&published, decision, "read")?;
-        let scores = &report.fields["scores_in_proposal_order"];
+        let scores = &report.fields["proposal_outcomes"];
         if selected {
             assert_eq!(report.fields["status"], "selected");
             assert_eq!(report.one("selected")?, plan);
-            assert_eq!(scores, &json!([{"denominator":"2","gain_numerator":"8"}]));
+            assert_eq!(
+                scores,
+                &json!([{"outcome":"scored","denominator":"2","gain_numerator":"8"}])
+            );
         } else {
             assert_eq!(
                 report.fields["status"], "abstained",
                 "{proposed}, {requested}"
             );
             assert!(report.roles("selected").next().is_none());
-            assert!(scores[0]["open"].as_str().is_some());
+            assert_eq!(
+                scores[0],
+                json!({"outcome":"ineligible","reason":"objective_mismatch"})
+            );
         }
     }
     Ok(())
@@ -308,8 +325,12 @@ fn dance_score_readings_are_bound_to_the_claimed_edition() -> Result<()> {
     let subject = "Study E, phrase 3";
     let scope = "Kinetography score, count 7";
     let record = |kind, fields, links| put(&db, kind, subject, scope, fields, links);
-    let original = db.blob(b"Autograph: step right on count 7.", Id::blob(PUBLIC))?;
-    let later = db.blob(b"Reconstruction: step left on count 7.", Id::blob(PUBLIC))?;
+    let original = db
+        .blob(b"Autograph: step right on count 7.", Id::blob(PUBLIC))?
+        .id;
+    let later = db
+        .blob(b"Reconstruction: step left on count 7.", Id::blob(PUBLIC))?
+        .id;
     let profile = put(
         &db,
         Kind::Profile,
@@ -375,7 +396,7 @@ fn dance_score_readings_are_bound_to_the_claimed_edition() -> Result<()> {
         let (peer, id, receipt) = assess_on_both(&db, &head, &query(claim, arg, policy)?)?;
         assert_eq!(receipt.result, Some(expected));
         let cut = peer.snapshot("assessed", [head.id()?].into())?;
-        let label = peer.label(&cut, id, "synthetic", None, None)?;
+        let label = peer.label(&cut, id, "synthetic", LabelSelector::Claim)?;
         let labeled = peer.snapshot("labeled", [cut.id()?].into())?;
         let mut value = json!(expected);
         if expected == Supported {
@@ -451,8 +472,8 @@ fn radial_growth_corrections_need_a_report_covering_the_measurement() -> Result<
             expected == Refuted
         );
         match expected {
-            Refuted => assert_eq!(receipt.branches[0]["joint"], json!([79, 87])),
-            Supported => assert_eq!(receipt.branches[0]["joint"], json!([129, 137])),
+            Refuted => assert_eq!(json!(receipt.branches[0])["joint"], json!([79, 87])),
+            Supported => assert_eq!(json!(receipt.branches[0])["joint"], json!([129, 137])),
             _ => assert!(receipt.branches.is_empty()),
         }
     }
@@ -487,7 +508,7 @@ fn yarn_extension_excludes_required_corrections_outside_the_load_cycle() -> Resu
                 expected == Refuted
             );
             if expected == Supported {
-                assert_eq!(receipt.branches[0]["joint"], json!([129, 137]));
+                assert_eq!(json!(receipt.branches[0])["joint"], json!([129, 137]));
                 assert!(
                     receipt
                         .checks
@@ -497,7 +518,7 @@ fn yarn_extension_excludes_required_corrections_outside_the_load_cycle() -> Resu
                             && c.status == Status::NotApplicable)
                 );
             } else {
-                assert_eq!(receipt.branches[0]["joint"], json!([79, 87]));
+                assert_eq!(json!(receipt.branches[0])["joint"], json!([79, 87]));
             }
         }
     }

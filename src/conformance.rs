@@ -22,7 +22,56 @@ pub struct Case {
     pub packet: String,
     pub query: Query,
 }
-pub type Cases = BTreeMap<String, Case>;
+/// A conformance document keyed by case name. Duplicate names make an input ambiguous.
+#[derive(Serialize, Deserialize)]
+#[serde(transparent, bound(deserialize = "T: Deserialize<'de>"))]
+pub struct CaseMap<T>(
+    #[serde(deserialize_with = "crate::profile::unique_json::named")] BTreeMap<String, T>,
+);
+
+impl<T> Default for CaseMap<T> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<T> CaseMap<T> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl<T, const N: usize> TryFrom<[(String, T); N]> for CaseMap<T> {
+    type Error = anyhow::Error;
+    fn try_from(entries: [(String, T); N]) -> Result<Self> {
+        let mut map = Self::new();
+        for (name, value) in entries {
+            ensure!(map.insert(name, value).is_none(), "duplicate case name");
+        }
+        Ok(map)
+    }
+}
+
+impl<T> std::ops::Deref for CaseMap<T> {
+    type Target = BTreeMap<String, T>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for CaseMap<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T> From<BTreeMap<String, T>> for CaseMap<T> {
+    fn from(entries: BTreeMap<String, T>) -> Self {
+        Self(entries)
+    }
+}
+
+pub type Cases = CaseMap<Case>;
 pub fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
     let file = File::create_new(path)?;
     let mut writer = BufWriter::new(file);
@@ -211,27 +260,24 @@ impl ExpectedEvidence {
                     == arguments,
             "case {id} lacks adjudicated argument contributions"
         );
-        let examined: BTreeSet<_> = receipt
-            .argument_evidence
-            .iter()
-            .map(|arg| arg.argument)
-            .collect();
+        let examined = receipt.argument_evidence.iter().map(|arg| &arg.argument);
         Ok(
             if !receipt.horizon_complete
                 || !receipt.frontier.is_empty()
-                || receipt.unscanned_records_from.is_some()
+                || !receipt.notice_scan_complete()
             {
                 Some("incomplete evidence horizon".into())
+            } else if !examined.eq(case.query.arguments.iter()) {
+                Some("examined arguments differ from the query".into())
             } else if entry.head != self.head
-                || entry.target != case.query.target
-                || entry.policy != case.query.policy
+                || entry.query != case.query
                 || ![case.query.target, case.query.policy]
                     .iter()
                     .all(|id| receipt.dependencies.contains(id))
             {
-                Some("wrong snapshot, target or policy".into())
-            } else if examined != arguments || examined.len() != receipt.argument_evidence.len() {
-                Some("examined arguments differ from the query".into())
+                Some("wrong snapshot or assessment query".into())
+            } else if let Err(error) = receipt.validate_argument_ranges() {
+                Some(error.to_string())
             } else {
                 self.checks
                     .iter()
@@ -251,16 +297,10 @@ impl ExpectedEvidence {
 
     fn obligation_failure(&self, receipt: &Receipt) -> Option<String> {
         let tasks = &receipt.open_tasks;
-        if tasks.iter().any(|task| task.message.trim().is_empty()) {
+        if tasks.values().any(|message| message.trim().is_empty()) {
             return Some("a structured open task has no display message".into());
         }
-        let keys = tasks
-            .iter()
-            .map(|task| task.key.clone())
-            .collect::<BTreeSet<_>>();
-        if keys.len() != tasks.len() {
-            return Some("a structured open task key occurs with conflicting messages".into());
-        }
+        let keys: BTreeSet<_> = tasks.keys().cloned().collect();
         if keys == self.tasks {
             None
         } else {
@@ -321,24 +361,18 @@ impl ExpectedEvidence {
         if expected.values().map(Vec::len).sum::<usize>() != receipt.branches.len() {
             return Some("wrong number of scientific branches".into());
         }
-        let mut claimed = vec![false; receipt.branches.len()];
         for entry in &receipt.argument_evidence {
             let mut remaining = expected.remove(&entry.argument).unwrap_or_default();
-            let range = entry.branches.clone();
-            let Some(branches) = receipt.branches.get(range.clone()) else {
-                return Some("invalid argument branch range".into());
-            };
+            let branches = &receipt.branches[entry.branches.clone()];
             if remaining.len() != branches.len() {
                 return Some(format!(
                     "wrong branch count for argument {}",
                     entry.argument
                 ));
             }
-            for (index, branch) in range.zip(branches) {
-                if std::mem::replace(&mut claimed[index], true) {
-                    return Some("overlapping argument branch ranges".into());
-                }
-                let Some(matched) = remaining.iter().position(|&wanted| wanted == branch) else {
+            for branch in branches {
+                let encoded = serde_json::json!(branch);
+                let Some(matched) = remaining.iter().position(|&wanted| wanted == &encoded) else {
                     return Some(format!(
                         "wrong scientific branch for argument {}",
                         entry.argument
@@ -351,21 +385,21 @@ impl ExpectedEvidence {
     }
 }
 /// Per-case expectations deserialized from the suite's adjudicated evidence key.
-pub type SuiteKey = BTreeMap<String, ExpectedEvidence>;
+pub type SuiteKey = CaseMap<ExpectedEvidence>;
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaseReceipt {
     pub head: Id,
-    pub target: Id,
-    pub policy: Id,
+    pub query: Query,
     pub receipt: Receipt,
 }
-pub type Submissions = BTreeMap<String, CaseReceipt>;
+pub type Submissions = CaseMap<CaseReceipt>;
 
 /// Receiver-owned ceilings on the sum of the work requested by all suite cases.
 #[derive(clap::Args)]
 pub struct SuiteWork {
-    /// Maximum evaluation steps for scans and arguments, plus one per previous receipt reference.
+    /// Maximum evaluation steps for scans and arguments, plus one per previous receipt or required notice.
     #[arg(long, default_value_t = Self::default().max_total_steps)]
     max_total_steps: u64,
     /// Maximum sum of declared evaluation byte budgets for all cases.
@@ -392,6 +426,7 @@ impl SuiteWork {
             let charge = (1 + q.arguments.len() as u64)
                 .checked_mul(q.budget.max(1) as u64)
                 .and_then(|steps| steps.checked_add(q.previous_receipts.len() as u64))
+                .and_then(|steps| steps.checked_add(q.required_notices.len() as u64))
                 .context("suite step charge overflow")?;
             steps = steps
                 .checked_sub(charge)
@@ -406,22 +441,56 @@ impl SuiteWork {
 
 pub(crate) const DEFAULT_PACKET_BYTES: u64 = 1 << 30;
 
+pub(crate) struct SuiteDirectory(cap_std::fs::Dir);
+
+impl SuiteDirectory {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        Ok(Self(cap_std::fs::Dir::open_ambient_dir(
+            path,
+            cap_std::ambient_authority(),
+        )?))
+    }
+
+    pub(crate) fn file(&self, name: &str) -> Result<File> {
+        use cap_fs_ext::{FollowSymlinks, OpenOptions, OpenOptionsFollowExt, OpenOptionsSyncExt};
+        ensure!(
+            !name.is_empty()
+                && !name.starts_with('.')
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b)),
+            "invalid packet name"
+        );
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No).nonblock(true);
+        let file = self
+            .0
+            .open_with(name, &options)
+            .with_context(|| format!("opening suite file {name}"))?
+            .into_std();
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file(), "expected a regular suite file");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            ensure!(
+                metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                "unexpected reparse point in suite"
+            );
+        }
+        Ok(file)
+    }
+}
+
 fn with_packet<T>(
-    dir: &Path,
+    dir: &SuiteDirectory,
     name: &str,
     remaining: &mut u64,
     read: impl FnOnce(&mut dyn Read) -> Result<T>,
 ) -> Result<T> {
-    ensure!(
-        !name.is_empty()
-            && !name.starts_with('.')
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b)),
-        "invalid packet name"
-    );
     let limit = (*remaining).min(Bundle::MAX_FILE_BYTES);
-    let mut reader = File::open(dir.join(name))?.take(limit + 1);
+    let mut reader = dir.file(name)?.take(limit + 1);
     let value = read(&mut reader);
     let consumed = limit + 1 - reader.limit();
     ensure!(
@@ -433,7 +502,7 @@ fn with_packet<T>(
 }
 
 pub(crate) fn suite_id(
-    dir: &Path,
+    dir: &SuiteDirectory,
     cases: &Cases,
     cases_id: Id,
     evidence_id: Id,
@@ -456,9 +525,9 @@ pub(crate) fn suite_id(
 }
 
 pub fn run(dir: &Path, cases: &Cases) -> Result<Submissions> {
-    let mut results = BTreeMap::new();
+    let mut results = Submissions::default();
     visit_cases(
-        dir,
+        &SuiteDirectory::open(dir)?,
         cases,
         &SuiteWork::default(),
         DEFAULT_PACKET_BYTES,
@@ -471,7 +540,7 @@ pub fn run(dir: &Path, cases: &Cases) -> Result<Submissions> {
 }
 
 pub(crate) fn report(
-    dir: &Path,
+    dir: &SuiteDirectory,
     cases: &Cases,
     limit: usize,
     work: &SuiteWork,
@@ -512,7 +581,7 @@ pub(crate) fn report(
 }
 
 fn visit_cases(
-    dir: &Path,
+    dir: &SuiteDirectory,
     cases: &Cases,
     work: &SuiteWork,
     mut packet_budget: u64,
@@ -520,7 +589,7 @@ fn visit_cases(
 ) -> Result<()> {
     work.admit(cases)?;
     let mut packets: BTreeMap<&str, Vec<_>> = BTreeMap::new();
-    for (key, case) in cases {
+    for (key, case) in cases.iter() {
         packets
             .entry(&case.packet)
             .or_default()
@@ -540,8 +609,7 @@ fn visit_cases(
                 key,
                 CaseReceipt {
                     head,
-                    target: query.target,
-                    policy: query.policy,
+                    query: query.clone(),
                     receipt,
                 },
             )?;
@@ -562,7 +630,7 @@ fn verdict(receipt: &Receipt) -> Result<String> {
     let scores: BTreeSet<_> = receipt
         .branches
         .iter()
-        .filter_map(|b| b["score"].as_str())
+        .filter_map(|branch| branch.score().map(|s| s.as_str()))
         .collect();
     if scores.is_empty() {
         Ok("unknown".into())
@@ -610,7 +678,7 @@ pub fn grade(cases: &Cases, evidence: &SuiteKey, submitted: &Submissions) -> Res
         "unresolved",
         "unknown",
     ];
-    for (id, case) in cases {
+    for (id, case) in cases.iter() {
         ensure!(!case.family.trim().is_empty(), "empty case family");
         let expected = &evidence[id];
         let entry = &submitted[id];

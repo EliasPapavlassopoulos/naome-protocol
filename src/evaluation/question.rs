@@ -1,8 +1,8 @@
-use super::{AssessmentScope, OpenTask, Receipt, Standing, default_byte_limit};
+use super::{AssessmentScope, OpenTasks, Receipt, Standing, default_byte_limit};
 use crate::{
     executor::ReadbackAttestation,
     payload::CAPTURED_EVIDENCE_SCOPE,
-    profile::{DependencyRole, Document, Kind, Link},
+    profile::{DependencyRole, Document, Kind, Link, PublicKey},
     store::{
         Archive, BacklinkIndex, InventoryBudgetExceeded, InventoryReadBudget, InventoryReader,
         Snapshot,
@@ -44,7 +44,7 @@ pub struct QuestionView {
 
 impl QuestionView {
     /// Apply the recipient's readback signer policy to the signatures verified in this view.
-    pub fn assess_readback_signers(&mut self, trusted: &BTreeSet<String>) {
+    pub fn assess_readback_signers(&mut self, trusted: &BTreeSet<PublicKey>) {
         for signature in self
             .records
             .iter_mut()
@@ -53,6 +53,15 @@ impl QuestionView {
             signature.signer_trusted = Some(trusted.contains(&signature.signer));
         }
     }
+}
+
+/// Interpretation of an assessment record in a question view, independent of scan coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssessmentStatus {
+    External,
+    Native,
+    InvalidNative,
 }
 
 #[derive(Serialize)]
@@ -75,6 +84,8 @@ pub struct QuestionRecord {
     /// Materialization separately checks their sequence, length and digest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_availability: Option<ReadStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assessment_status: Option<AssessmentStatus>,
     pub reported_standing: Option<Standing>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assessment_scope: Option<AssessmentScope>,
@@ -83,10 +94,10 @@ pub struct QuestionRecord {
     pub visible_reassessments: Vec<Id>,
     pub open_checks: BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub open_tasks: Option<BTreeSet<OpenTask>>,
+    pub open_tasks: Option<OpenTasks>,
     /// Tasks attributed to the assessment's reported predecessor.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub carried_open_tasks: Option<BTreeSet<OpenTask>>,
+    pub carried_open_tasks: Option<OpenTasks>,
 }
 
 fn anchors(document: &Document, role: &str) -> bool {
@@ -270,7 +281,10 @@ impl QuestionWalk<'_> {
                         .iter()
                         .any(|edge| edge.target == target && anchors(document, &edge.role))
                     && (document.kind != Kind::Attestation
-                        || self.documents[&target].kind == Kind::Occurrence)
+                        || self
+                            .documents
+                            .get(&target)
+                            .is_some_and(|doc| doc.kind == Kind::Occurrence))
                 {
                     related.push(id);
                 }
@@ -335,6 +349,7 @@ impl QuestionWalk<'_> {
         }
 
         let mut unavailable_inputs = BTreeSet::new();
+        let mut blob_sources = BTreeSet::new();
         // The first pass already inspected incoming links for every anchor.
         let mut evidence: VecDeque<_> = related.iter().map(|&id| (id, false)).collect();
         while let Some((id, inspect_followups)) = evidence.pop_front() {
@@ -344,6 +359,10 @@ impl QuestionWalk<'_> {
                         evidence.push_back((child, true));
                     }
                 }
+            }
+            // Blobs have no document to expand, but notices can cite their exact version.
+            if !id.is_record() {
+                continue;
             }
             let inputs: Vec<_> = self.documents[&id]
                 .inputs
@@ -356,8 +375,13 @@ impl QuestionWalk<'_> {
                     break;
                 }
                 if !target.is_record() {
-                    if self.blob_dependency(target) == ReadStatus::Unavailable {
+                    let status = self.blob_dependency(target);
+                    if status == ReadStatus::Unavailable {
                         unavailable_inputs.insert(target);
+                    }
+                    // A readable record still identifies the source after its bytes are withdrawn.
+                    if status != ReadStatus::Unexamined && blob_sources.insert(target) {
+                        evidence.push_back((target, true));
                     }
                     continue;
                 }
@@ -483,15 +507,19 @@ fn question_record(
     visible_reassessments: Vec<Id>,
     chunk_availability: Option<ReadStatus>,
 ) -> QuestionRecord {
-    let record: Option<Receipt> = (document.kind == Kind::Assessment)
-        .then(|| document.field("original_transcript").ok())
-        .flatten();
-    let assessment_scope = record
-        .as_ref()
-        .and_then(|_| AssessmentScope::reported(&document).ok());
-    let carried_open_tasks = assessment_scope
-        .as_ref()
-        .and_then(|_| super::replay::carried_tasks(&document).ok().flatten());
+    let (assessment_status, report) = if document.kind == Kind::Assessment {
+        match super::replay::ReportedAssessment::read(&document) {
+            Ok(Some(report)) => (Some(AssessmentStatus::Native), Some(report)),
+            Ok(None) => (Some(AssessmentStatus::External), None),
+            Err(_) => (Some(AssessmentStatus::InvalidNative), None),
+        }
+    } else {
+        (None, None)
+    };
+    let (record, assessment_scope, carried_open_tasks) = match report {
+        Some(report) => (Some(report.receipt), Some(report.scope), report.carried),
+        None => (None, None, None),
+    };
     let text = super::finite_sets::display_claim(&document)
         .or_else(|| super::science::RawChange::display_claim(&document))
         .or_else(|| super::typed_outcome::display(&document))
@@ -501,6 +529,7 @@ fn question_record(
                 .find_map(|key| document.field(key).ok())
         })
         .or_else(|| match document.kind {
+            Kind::Question => document.field("question").ok(),
             Kind::Occurrence => document.field("detail").ok(),
             Kind::Closure => document.field("result").ok(),
             _ => None,
@@ -528,17 +557,16 @@ fn question_record(
             .into_iter()
             .filter(|link| related.contains(&link.target))
             .collect(),
-        reported_standing: assessment_scope
-            .as_ref()
-            .and_then(|_| record.as_ref()?.result),
-        assessment_scope,
-        visible_reassessments,
+        assessment_status,
+        reported_standing: record.as_ref().and_then(|r| r.result),
         open_checks: record
             .as_ref()
             .map(Receipt::obligations)
             .unwrap_or_default(),
-        open_tasks: record.map(|receipt| receipt.open_tasks),
+        visible_reassessments,
         carried_open_tasks,
+        open_tasks: record.map(|r| r.open_tasks),
+        assessment_scope,
     }
 }
 
@@ -645,7 +673,7 @@ mod tests {
         let public = Id::blob(PUBLIC);
         let policy =
             serde_json::to_vec(&json!({"version": 1, "purposes": ["read", "x".repeat(4096)]}))?;
-        let acl = archive.blob(&policy, public)?;
+        let acl = archive.blob(&policy, public)?.id;
         let question = archive.document(
             &Document::new(Kind::Question, "test question", "test", json!({}), vec![])?,
             acl,

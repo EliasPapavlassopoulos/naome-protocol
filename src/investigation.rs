@@ -1,6 +1,7 @@
 use crate::{
     executor::{Dispatch, Request},
-    profile::{Document, Kind, PUBLIC, RESEARCH_POLICY, allows, attest, link},
+    payload::PayloadCheckOutcome,
+    profile::{Document, Kind, PUBLIC, PublicKey, RESEARCH_POLICY, allows, attest, link},
     store::{Archive, ByteBudget, InventoryReader, ObjectAvailability, Snapshot},
     wire::Id,
 };
@@ -8,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{cmp::Ordering, collections::BTreeSet};
+use std::{cmp::Ordering, collections::BTreeSet, fmt::Display, num::NonZeroU128, str::FromStr};
 
 /// Each outcome row contains joint integer masses for its outcome and the possible worlds.
 /// All feasible decisions remain available after observation; losses share one unit.
@@ -20,7 +21,7 @@ pub struct ObservationModel {
     pub loss_unit: String,
     pub acquisition_cost: i64,
 }
-fn decimal<S: serde::Serializer>(value: &i128, serializer: S) -> Result<S::Ok, S::Error> {
+fn decimal<T: Display, S: serde::Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_str(value)
 }
 
@@ -163,7 +164,7 @@ impl Archive {
         &mut self,
         s: &Snapshot,
         r: &Request,
-        authority_keys: &BTreeSet<String>,
+        authority_keys: &BTreeSet<PublicKey>,
         witness: &ed25519_dalek::SigningKey,
         now: u64,
     ) -> Result<Execution> {
@@ -201,7 +202,10 @@ impl Archive {
                 allows(&grant, "read"),
                 "execution evidence rights unavailable"
             );
-            let (access, availability) = archive.store_blob(&grant, Id::blob(PUBLIC))?;
+            let crate::store::BlobDeposit {
+                id: access,
+                availability,
+            } = archive.blob(&grant, Id::blob(PUBLIC))?;
             ensure!(
                 availability == ObjectAvailability::Available,
                 "execution access descriptor unavailable"
@@ -214,7 +218,8 @@ impl Archive {
             let closure = match (state.as_str(), occurrence) {
                 ("observed", Some(id)) => {
                     let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-                    let closure = self.close_payload_check(&tx, r, &decision, plan_id, id)?;
+                    let closure =
+                        self.close_payload_check(&tx, r, &decision, plan_id, target, id)?;
                     tx.commit()?;
                     Some(closure)
                 }
@@ -227,9 +232,16 @@ impl Archive {
             });
         }
         let checked = self.materialize(s, target, "read", limit, std::io::sink());
-        let (passed, detail) = match checked {
-            Ok(n) => (true, format!("verified {n} bytes")),
-            Err(e) => (false, e.to_string()),
+        let (outcome, detail) = match checked {
+            Ok(n) => (PayloadCheckOutcome::Verified, format!("verified {n} bytes")),
+            Err(error) => (
+                error
+                    .downcast_ref()
+                    .copied()
+                    // The sink cannot fail. An unclassified error here is a record decoding error.
+                    .unwrap_or(PayloadCheckOutcome::InvalidDescriptor),
+                format!("{error:#}"),
+            ),
         };
         let report = Document::new(
             Kind::Occurrence,
@@ -239,7 +251,8 @@ impl Archive {
                 "attempt": r.attempt,
                 "execution": "observed",
                 "operation": r.operation,
-                "passed": passed,
+                "passed": outcome == PayloadCheckOutcome::Verified,
+                "payload_outcome": outcome,
                 "detail": detail,
                 "source": "local computation",
                 "time": now,
@@ -254,9 +267,9 @@ impl Archive {
             access,
         )?;
         let head = self.snapshot("local-executor", [s.id()?].into())?;
-        let trusted = [hex::encode(witness.verifying_key().to_bytes())].into();
+        let trusted = [PublicKey::from(witness.verifying_key())].into();
         self.reconcile_attempt(&head, &r.attempt, id, signature, &trusted)?;
-        let closure = self.close_payload_check(&tx, r, &decision, plan_id, id)?;
+        let closure = self.close_payload_check(&tx, r, &decision, plan_id, target, id)?;
         tx.commit()?;
         Ok(Execution {
             state: "observed".into(),
@@ -270,6 +283,7 @@ impl Archive {
         r: &Request,
         decision: &Document,
         plan: Id,
+        descriptor: Id,
         id: Id,
     ) -> Result<Id> {
         let saved: Option<String> = tx.query_row(
@@ -277,13 +291,20 @@ impl Archive {
             params![r.attempt, id.to_string()],
             |row| row.get(0),
         )?;
+        let check_readback = |readback: Document| -> Result<bool> {
+            ensure!(readback.scope == decision.scope, "wrong readback scope");
+            readback.check_reported_action(&r.operation, || Ok(descriptor))?;
+            readback
+                .payload_check_result(&readback.field::<String>("execution")?)?
+                .context("closure requires an observed payload check")
+        };
         if let Some(closure) = saved {
+            // Revalidate the recorded witness without sealing a new head on a retry.
+            check_readback(self.read_with(id, |key| self.resolve_local(key))?)?;
             return closure.parse();
         }
         let head = self.snapshot("local-readback", BTreeSet::new())?;
-        let readback = self.read(&head, id, "read")?;
-        ensure!(readback.scope == decision.scope, "wrong readback scope");
-        let result = if readback.field::<bool>("passed")? {
+        let result = if check_readback(self.read(&head, id, "read")?)? {
             "success"
         } else {
             "inconclusive"
@@ -323,14 +344,112 @@ impl Archive {
 pub struct Selection {
     pub question: Id,
     pub proposals: BTreeSet<Id>,
+    #[serde(deserialize_with = "crate::profile::unique_json::named")]
     pub ceilings: std::collections::BTreeMap<String, u64>,
     pub objective: String,
     pub loss_unit: String,
 }
+/// One decision per proposal edge in its canonical order.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProposalOutcome {
+    Scored {
+        #[serde(serialize_with = "decimal", deserialize_with = "read_decimal")]
+        gain_numerator: i128,
+        #[serde(serialize_with = "decimal", deserialize_with = "read_decimal")]
+        denominator: NonZeroU128,
+    },
+    Ineligible {
+        reason: ProposalRejection,
+    },
+}
+
+fn read_decimal<'de, T, D>(d: D) -> Result<T, D::Error>
+where
+    T: FromStr + Display,
+    T::Err: Display,
+    D: serde::Deserializer<'de>,
+{
+    let literal = String::deserialize(d)?;
+    let value: T = literal.parse().map_err(serde::de::Error::custom)?;
+    if value.to_string() != literal {
+        return Err(serde::de::Error::custom("noncanonical decimal integer"));
+    }
+    Ok(value)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalRejection {
+    InvalidProposal,
+    OutsideQuestion,
+    ObjectiveMismatch,
+    UnsupportedAction,
+    ResourceCeiling,
+    LossUnitMismatch,
+    DecisionProblemMismatch,
+    PriorMismatch,
+    InvalidObservationModel,
+}
+
+/// A selection request names a different decision problem from the registered question.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionRequestMismatch {
+    Objective,
+    LossUnit,
+}
+
+impl std::fmt::Display for SelectionRequestMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Objective => "requested objective differs from the registered question",
+            Self::LossUnit => "requested loss unit differs from the registered question",
+        })
+    }
+}
+
+impl std::error::Error for SelectionRequestMismatch {}
+
+/// Evidence whose access could not be established for a selection at the requested snapshot.
+#[derive(Debug)]
+pub struct SelectionInputsUnavailable {
+    pub inputs: BTreeSet<Id>,
+}
+
+impl std::fmt::Display for SelectionInputsUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("selection inputs unavailable at the requested snapshot")
+    }
+}
+
+impl std::error::Error for SelectionInputsUnavailable {}
+
 impl Archive {
     /// Rank observational plans for one decision problem. Execution independently rechecks authority.
     pub fn select(&self, s: &Snapshot, request: &Selection) -> Result<Id> {
-        let question = self.read(s, request.question, "read")?;
+        self.select_in(InventoryReader::materialized(self, s), request)
+    }
+
+    /// Rank proposals at a pinned head using authenticated paths to the inputs.
+    pub fn select_at(&self, head: Id, request: &Selection) -> Result<Id> {
+        self.select_in(self.inventory_reader(head)?, request)
+    }
+
+    fn select_in(&self, inventory: InventoryReader<'_>, request: &Selection) -> Result<Id> {
+        let tx = self
+            .db
+            .is_autocommit()
+            .then(|| Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate))
+            .transpose()?;
+        let question = self.read_with(request.question, |id| {
+            inventory
+                .resolve(id)
+                .map(|(bytes, _)| bytes)
+                .with_context(|| SelectionInputsUnavailable {
+                    inputs: [id].into(),
+                })
+        })?;
         ensure!(
             question.kind == Kind::Question && !request.proposals.is_empty(),
             "need a question and proposed plans"
@@ -338,78 +457,94 @@ impl Archive {
         let losses: Vec<Vec<i64>> = question.field("losses")?;
         let registered_unit = question.field::<String>("loss_unit")?;
         let registered_objective = question.field::<String>("objective")?;
+        ensure!(
+            registered_objective == request.objective,
+            SelectionRequestMismatch::Objective
+        );
+        ensure!(
+            registered_unit == request.loss_unit,
+            SelectionRequestMismatch::LossUnit
+        );
         let prior: Vec<u64> = question.field("prior_masses")?;
         let prior_total: i128 = prior.iter().copied().map(i128::from).sum();
         ensure!(prior_total > 0, "no prior mass");
         let mut best = None;
-        let mut scores = vec![];
+        let mut outcomes = Vec::with_capacity(request.proposals.len());
         let mut links = vec![link("question", request.question)];
         for &id in &request.proposals {
             links.push(link("proposal", id));
-            let evaluation = (|| -> Result<ValueOfInformation> {
-                let plan = self.read(s, id, "read")?;
-                ensure!(
-                    plan.kind == Kind::Plan
-                        && plan.one("question")? == request.question
-                        && plan.subject == question.subject
-                        && plan.scope == question.scope,
-                    "proposal outside question"
-                );
-                ensure!(
-                    plan.field::<String>("objective")? == request.objective
-                        && registered_objective == request.objective
-                        && plan.field::<String>("action_type")? == "observation",
-                    "incompatible objective or action"
-                );
-                let costs: std::collections::BTreeMap<String, u64> = plan.field("costs")?;
-                ensure!(
-                    costs
-                        .iter()
-                        .all(|(u, n)| request.ceilings.get(u).is_some_and(|cap| n <= cap)),
-                    "resource ceiling"
-                );
-                let model: ObservationModel = plan.field("observation_model")?;
-                ensure!(
-                    model.loss_unit == request.loss_unit,
-                    "incommensurate acquisition cost"
-                );
-                ensure!(
-                    registered_unit == model.loss_unit,
-                    "loss unit differs from the registered question"
-                );
-                ensure!(model.losses == losses, "different decision problem");
-                let (value, marginal) = model.evaluate_with_marginal()?;
-                ensure!(marginal.len() == prior.len(), "different decision problem");
-                ensure!(
-                    marginal.iter().zip(&prior).all(|(&actual, &registered)| {
+            let evaluation = (|| -> Result<ValueOfInformation, ProposalRejection> {
+                use ProposalRejection::*;
+                let plan = inventory.read(id).map_err(|_| InvalidProposal)?;
+                if plan.kind != Kind::Plan
+                    || plan.one("question").ok() != Some(request.question)
+                    || plan.subject != question.subject
+                    || plan.scope != question.scope
+                {
+                    return Err(OutsideQuestion);
+                }
+                if plan.fields.get("objective").and_then(|v| v.as_str())
+                    != Some(&registered_objective)
+                {
+                    return Err(ObjectiveMismatch);
+                }
+                if plan.fields.get("action_type").and_then(|v| v.as_str()) != Some("observation") {
+                    return Err(UnsupportedAction);
+                }
+                let costs: std::collections::BTreeMap<String, u64> =
+                    plan.field("costs").map_err(|_| InvalidProposal)?;
+                if !costs
+                    .iter()
+                    .all(|(unit, cost)| request.ceilings.get(unit).is_some_and(|cap| cost <= cap))
+                {
+                    return Err(ResourceCeiling);
+                }
+                let model: ObservationModel = plan
+                    .field("observation_model")
+                    .map_err(|_| InvalidObservationModel)?;
+                if model.loss_unit != registered_unit {
+                    return Err(LossUnitMismatch);
+                }
+                if model.losses != losses {
+                    return Err(DecisionProblemMismatch);
+                }
+                let (value, marginal) = model
+                    .evaluate_with_marginal()
+                    .map_err(|_| InvalidObservationModel)?;
+                if marginal.len() != prior.len()
+                    || !marginal.iter().zip(&prior).all(|(&actual, &registered)| {
                         compare_ratios(
                             (actual, value.denominator),
                             (i128::from(registered), prior_total),
                         ) == Ordering::Equal
-                    }),
-                    "observation does not preserve registered prior probabilities"
-                );
+                    })
+                {
+                    return Err(PriorMismatch);
+                }
                 Ok(value)
             })();
-            match evaluation {
+            outcomes.push(match evaluation {
                 Ok(v) => {
-                    scores.push(json!({"gain_numerator":v.net_gain_numerator.to_string(),"denominator":v.denominator.to_string()}));
                     let gain = (v.net_gain_numerator, v.denominator);
                     if gain.0 > 0
                         && best.is_none_or(|(_, previous)| compare_ratios(gain, previous).is_gt())
                     {
                         best = Some((id, gain));
                     }
+                    ProposalOutcome::Scored {
+                        gain_numerator: v.net_gain_numerator,
+                        denominator: u128::try_from(v.denominator)?.try_into()?,
+                    }
                 }
-                Err(e) => scores.push(json!({"open":e.to_string()})),
-            }
+                Err(reason) => ProposalOutcome::Ineligible { reason },
+            });
         }
         if let Some((id, _)) = best {
             links.push(link("selected", id));
         }
-        let head = self.deposit_manifest(s)?;
+        let head = inventory.deposit_manifest()?;
         links.push(link("snapshot", head));
-        self.document(
+        let id = inventory.deposit_derived(
             &Document::new(
                 Kind::Selection,
                 &question.subject,
@@ -419,13 +554,18 @@ impl Archive {
                     "criterion": "positive expected reduction in loss after acquisition cost",
                     "loss_unit": request.loss_unit,
                     "ceilings": request.ceilings,
-                    "scores_in_proposal_order": scores,
+                    "proposal_outcomes": outcomes,
                     "tie_rule": "ascending content identifier",
                     "status": if best.is_some(){"selected"}else{"abstained"},
                 }),
                 links,
             )?,
-            Id::blob(PUBLIC),
-        )
+            &mut ByteBudget::new(crate::evaluation::default_byte_limit()),
+            None,
+        )?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        Ok(id)
     }
 }

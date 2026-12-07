@@ -1,3 +1,4 @@
+use crate::learning::LabelSelector;
 use crate::{
     evaluation::{OpenTaskKey, Query, Receipt, Standing, Status, WarrantBasis, assess},
     learning::{Example, TrainingRequest},
@@ -192,7 +193,7 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
         sign(store, argument, SCOPE, "data-origin", 7)?;
         queries.push(Query {
             target: claim,
-            arguments: vec![argument],
+            arguments: argument.into(),
             policy,
             budget: 10000,
             byte_limit: 64 * 1024 * 1024,
@@ -209,20 +210,19 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
         sign(store, id, SCOPE, "assessor", 4)?;
         receipts.push(id);
         let receipt_head = store.snapshot("East receipts", [s0].into())?;
-        labels.push(store.label(&receipt_head, id, "synthetic", None, None)?);
+        labels.push(store.label(&receipt_head, id, "synthetic", LabelSelector::Claim)?);
         if labels.len() == 1 {
             store.label(
                 &receipt_head,
                 id,
                 "synthetic",
-                Some("arithmetic replay"),
-                None,
+                LabelSelector::Check("arithmetic replay"),
             )?;
         }
     }
     let control_query = Query {
         target: control_claim,
-        arguments: vec![control_arg],
+        arguments: control_arg.into(),
         ..queries[0].clone()
     };
     let (id, result) = store.assess_and_deposit(s0, &control_query)?;
@@ -234,8 +234,7 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
         &store.snapshot("control readback", [s0].into())?,
         id,
         "synthetic",
-        None,
-        None,
+        LabelSelector::Claim,
     )?;
     let labeled = store.snapshot("East", [s0].into())?;
     let extraction = store.training_manifest(&TrainingRequest {
@@ -257,13 +256,13 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
         binary: true,
     })?;
     ensure!(
-        extraction.included.len() == 4,
+        extraction.included().count() == 4,
         "fixture training labels withheld: {:?}",
-        extraction.withheld
+        extraction.rows
     );
     let training = extraction.manifest;
     let mut positives = 0;
-    for &id in &extraction.included {
+    for id in extraction.included() {
         let label = store.read(&labeled, id, "train")?;
         if matches!(
             label.field::<String>("value")?.as_str(),
@@ -272,10 +271,12 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
             positives += 1;
         }
     }
-    let weights = store.blob(
-        &serde_json::to_vec(&[positives + 1, extraction.included.len() + 2])?,
-        Id::blob(PUBLIC),
-    )?;
+    let weights = store
+        .blob(
+            &serde_json::to_vec(&[positives + 1, extraction.included().count() + 2])?,
+            Id::blob(PUBLIC),
+        )?
+        .id;
     let model = bar(
         store,
         Kind::Model,
@@ -329,15 +330,18 @@ fn check_measurement(
         (index < 2 && receipt.result.is_none()) || (index >= 2 && receipt.result == Some(expected)),
         "unexpected assessment: {receipt:?}"
     );
-    let mut branches: Vec<_> = receipt
+    let mut branches = receipt
         .branches
         .iter()
-        .map(|row| (row["hull"].to_string(), row["score"].to_string()))
-        .collect();
-    let mut expected: Vec<_> = expected_branches
-        .iter()
-        .map(|(hull, score)| (json!(hull).to_string(), json!(score).to_string()))
-        .collect();
+        .map(|branch| match branch {
+            crate::evaluation::ReceiptBranch::Measurement { hull, score, .. }
+            | crate::evaluation::ReceiptBranch::CertifiedHull { hull, score, .. } => {
+                Ok((*hull, score.as_str()))
+            }
+            _ => anyhow::bail!("unexpected non-measurement branch"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut expected = expected_branches.to_vec();
     branches.sort();
     expected.sort();
     ensure!(branches == expected, "branch disagreement");
@@ -402,7 +406,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
     }
     let scored = b.snapshot("West labels", [s1.id()?].into())?;
     for &id in &new_receipts {
-        b.label(&scored, id, "synthetic", None, None)?;
+        b.label(&scored, id, "synthetic", LabelSelector::Claim)?;
     }
     let m = notice(&b, i.calibration, 10, 2)?;
     let s2 = b.snapshot("reconciled-S2", [s1.id()?].into())?;
@@ -419,10 +423,15 @@ pub fn trial(directory: &Path) -> Result<Value> {
             )?;
             let head = archive.snapshot("conflict receipts", [s2.id()?].into())?;
 
-            archive.label(&head, receipt, "synthetic", None, None)?;
+            archive.label(&head, receipt, "synthetic", LabelSelector::Claim)?;
             for branch in &r.branches {
-                let condition: Id = serde_json::from_value(branch["notice"].clone())?;
-                archive.label(&head, receipt, "synthetic", None, Some(condition))?;
+                let condition: Id = branch.condition().context("missing calibration notice")?;
+                archive.label(
+                    &head,
+                    receipt,
+                    "synthetic",
+                    LabelSelector::Condition(condition),
+                )?;
             }
         }
     }

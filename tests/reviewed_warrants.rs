@@ -1,6 +1,7 @@
 #![cfg(feature = "cli")]
 
 use anyhow::{Result, ensure};
+use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess},
     fixture::{self, fixture_key, put, sign},
@@ -142,11 +143,13 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
     );
 
     let public = Id::blob(PUBLIC);
-    let minutes = db.blob(
-        b"Resolution 12. Council orders the bridge opened on 1 June.",
-        public,
-    )?;
-    let register = db.blob(b"date,event\n1 June,bridge opened\n", public)?;
+    let minutes = db
+        .blob(
+            b"Resolution 12. Council orders the bridge opened on 1 June.",
+            public,
+        )?
+        .id;
+    let register = db.blob(b"date,event\n1 June,bridge opened\n", public)?.id;
     let warrant = profile(
         &db,
         "pro",
@@ -255,7 +258,7 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
     assert_eq!(contributions[1]["result"], "unresolved");
     assert_eq!(contributions[1]["source_required"], true);
 
-    let revised = db.blob(b"date,event\n1 July,bridge opened\n", public)?;
+    let revised = db.blob(b"date,event\n1 July,bridge opened\n", public)?.id;
     let notice = record(
         &db,
         Kind::Notice,
@@ -309,7 +312,7 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
 fn only_admitted_profiles_complete_signed_criteria_and_matching_sources_can_support_a_claim()
 -> Result<()> {
     let db = Archive::memory()?;
-    let source = db.blob(b"original record", Id::blob(PUBLIC))?;
+    let source = db.blob(b"original record", Id::blob(PUBLIC))?.id;
     let pro = profile(&db, "pro", json!({"dating":"Check the recorded date."}))?;
     let con = profile(
         &db,
@@ -522,7 +525,7 @@ fn check_interpretations_after_exchange(
     let root = tempfile::tempdir()?;
     let db = Archive::open(root.path().join("trial.sqlite"))?;
     let public = Id::blob(PUBLIC);
-    let source = db.blob(evidence.as_bytes(), public)?;
+    let source = db.blob(evidence.as_bytes(), public)?.id;
     let scope = "source interpretation";
     let assumption = |proposition: &str| {
         put(
@@ -661,7 +664,12 @@ fn check_interpretations_after_exchange(
             (Some(first), "supported"),
             (Some(second), expected),
         ] {
-            let label = recipient.label(&assessed, id, "synthetic", None, condition)?;
+            let label = recipient.label(
+                &assessed,
+                id,
+                "synthetic",
+                condition.map_or(LabelSelector::Claim, LabelSelector::Condition),
+            )?;
             let labels = recipient.snapshot("labels", [assessed.id()?].into())?;
             let stored = recipient.read(&labels, label, "read")?;
             assert_eq!(stored.fields["value"], expected);
@@ -675,7 +683,7 @@ fn check_interpretations_after_exchange(
 #[test]
 fn reassessment_keeps_an_unexamined_review_open_across_partial_snapshots() -> Result<()> {
     let db = Archive::memory()?;
-    let ledger = db.blob(b"entry", Id::blob(PUBLIC))?;
+    let ledger = db.blob(b"entry", Id::blob(PUBLIC))?.id;
     let profile = profile(&db, "pro", json!({"dating":"Check the date"}))?;
     let policy = policy(&db, &[profile], ledger)?;
     let claim = record(
@@ -692,8 +700,8 @@ fn reassessment_keeps_an_unexamined_review_open_across_partial_snapshots() -> Re
     assert!(receipt.horizon_complete);
     let task = receipt
         .open_tasks
-        .iter()
-        .find(|task| task.key.code == "review-criterion")
+        .keys()
+        .find(|task| task.code == "review-criterion")
         .unwrap();
     for i in 0..q.budget {
         record(&db, Kind::Occurrence, json!({"number":i}), vec![])?;
@@ -704,14 +712,14 @@ fn reassessment_keeps_an_unexamined_review_open_across_partial_snapshots() -> Re
         assert!(!next.receipt.horizon_complete);
         assert!(next.receipt.unscanned_records_from.is_some());
         assert!(next.receipt.argument_evidence.is_empty());
-        assert!(!next.receipt.open_tasks.contains(task));
-        assert!(next.carried_open_tasks.contains(task));
-        assert!(!next.cleared_open_tasks.contains(task));
-        assert!(!next.new_open_tasks.contains(task));
+        assert!(!next.receipt.open_tasks.contains_key(task));
+        assert!(next.carried_open_tasks.contains_key(task));
+        assert!(!next.cleared_open_tasks.contains_key(task));
+        assert!(!next.new_open_tasks.contains_key(task));
         let replay = db.replay_local_assessment(next.id)?;
         assert!(replay.matches);
         assert_eq!(replay.assessment_scope.reassessed_from, Some(previous));
-        assert!(!replay.replayed.open_tasks.contains(task));
+        assert!(!replay.replayed.open_tasks.contains_key(task));
         assert_eq!(replay.carried_open_tasks, next.carried_open_tasks);
         previous = next.id;
     }
@@ -751,10 +759,10 @@ fn reassessment_keeps_a_check_open_when_a_notice_blocks_its_argument() -> Result
     let (previous, receipt) = db.assess_and_deposit(head, &query(claim, policy, &[arg])?)?;
     let task = receipt
         .open_tasks
-        .iter()
-        .find(|task| task.key.criterion.as_deref() == Some("date"))
+        .keys()
+        .find(|task| task.criterion.as_deref() == Some("date"))
         .expect("missing required date check");
-    assert_eq!(task.key.argument, Some(arg));
+    assert_eq!(task.argument, Some(arg));
 
     let notice = record(
         &db,
@@ -767,9 +775,9 @@ fn reassessment_keeps_a_check_open_when_a_notice_blocks_its_argument() -> Result
     let next = db.reassess(later, previous, &[], None)?;
     assert!(next.receipt.horizon_complete && next.receipt.frontier.is_empty());
     assert!(next.receipt.applicable_notices.contains(&notice));
-    assert!(!next.cleared_open_tasks.contains(task));
-    assert!(!next.receipt.open_tasks.contains(task));
-    assert!(next.carried_open_tasks.contains(task));
+    assert!(!next.cleared_open_tasks.contains_key(task));
+    assert!(!next.receipt.open_tasks.contains_key(task));
+    assert!(next.carried_open_tasks.contains_key(task));
     assert!(db.replay_local_assessment(next.id)?.matches);
     Ok(())
 }
@@ -780,12 +788,14 @@ fn reassessment_closes_only_the_resolved_review_condition_and_rejects_obsolete_r
     let root = tempfile::tempdir()?;
     let db = Archive::open(root.path().join("trial.sqlite"))?;
     let public = Id::blob(PUBLIC);
-    let ledger = db.blob(
-        b"register entry",
-        Id::blob(naome_protocol::profile::READ_ONLY),
-    )?;
-    let first = db.blob(b"calendar A", public)?;
-    let second = db.blob(b"calendar B", public)?;
+    let ledger = db
+        .blob(
+            b"register entry",
+            Id::blob(naome_protocol::profile::READ_ONLY),
+        )?
+        .id;
+    let first = db.blob(b"calendar A", public)?.id;
+    let second = db.blob(b"calendar B", public)?.id;
     let profile = put(
         &db,
         Kind::Profile,
@@ -926,9 +936,11 @@ fn a_review_is_valid_only_for_its_signed_case_and_declared_polarity() -> Result<
     use Standing::{Contested, Refuted, Supported, Unresolved};
     let db = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let ledger = db.blob(b"Entry dates differ under the two calendars.", public)?;
-    let first = db.blob(b"Calendar A", public)?;
-    let second = db.blob(b"Calendar B", public)?;
+    let ledger = db
+        .blob(b"Entry dates differ under the two calendars.", public)?
+        .id;
+    let first = db.blob(b"Calendar A", public)?.id;
+    let second = db.blob(b"Calendar B", public)?.id;
     let claim = record(
         &db,
         Kind::Claim,
@@ -1033,7 +1045,7 @@ fn a_review_is_valid_only_for_its_signed_case_and_declared_polarity() -> Result<
 fn a_forwarded_review_retains_opposition_under_an_independent_assumption() -> Result<()> {
     let db = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let source = db.blob(b"three independent date estimates", public)?;
+    let source = db.blob(b"three independent date estimates", public)?.id;
     let claim = record(
         &db,
         Kind::Claim,
@@ -1057,8 +1069,12 @@ fn a_forwarded_review_retains_opposition_under_an_independent_assumption() -> Re
     for (instrument, side) in [("first", "pro"), ("second", "con"), ("third", "pro")] {
         let mut cases = Vec::new();
         if instrument != "third" {
-            let open = db.blob(format!("withhold {instrument}").as_bytes(), public)?;
-            let used = db.blob(format!("admit {instrument}").as_bytes(), public)?;
+            let open = db
+                .blob(format!("withhold {instrument}").as_bytes(), public)?
+                .id;
+            let used = db
+                .blob(format!("admit {instrument}").as_bytes(), public)?
+                .id;
             cases.extend([alternative(used, side), alternative(open, side)]);
             withheld.push(open);
         }
@@ -1111,7 +1127,12 @@ fn a_forwarded_review_retains_opposition_under_an_independent_assumption() -> Re
         assert_eq!(receipt.result, Some(Standing::Contested));
         let assessed = db.snapshot("assessed", [head].into())?;
         for (condition, expected) in [(withheld[0], "contested"), (withheld[1], "supported")] {
-            let id = db.label(&assessed, all, "synthetic", None, Some(condition))?;
+            let id = db.label(
+                &assessed,
+                all,
+                "synthetic",
+                LabelSelector::Condition(condition),
+            )?;
             let labels = db.snapshot("labels", [assessed.id()?].into())?;
             assert_eq!(db.read(&labels, id, "read")?.fields["value"], expected);
         }
@@ -1124,10 +1145,12 @@ fn a_forwarded_review_retains_opposition_under_an_independent_assumption() -> Re
 #[test]
 fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<()> {
     let db = Archive::memory()?;
-    let source = db.blob(b"edition with two dated entries", Id::blob(PUBLIC))?;
+    let source = db
+        .blob(b"edition with two dated entries", Id::blob(PUBLIC))?
+        .id;
     let cells = [
-        db.blob(b"first row", Id::blob(PUBLIC))?,
-        db.blob(b"second row", Id::blob(PUBLIC))?,
+        db.blob(b"first row", Id::blob(PUBLIC))?.id,
+        db.blob(b"second row", Id::blob(PUBLIC))?.id,
     ];
     let extent = |row| json!({"profile":"table-rows","selector":{"ranges":[[row,row+1]],"columns":["date"]}});
     let claim = record(
@@ -1209,13 +1232,15 @@ fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<
             receipt
                 .branches
                 .iter()
-                .any(|b| b["condition"] == json!(cells[0]) && b["result"] == "supported")
+                .any(|b| b.condition() == Some(cells[0])
+                    && b.standing() == Some(Standing::Supported))
         );
         assert!(
             receipt
                 .branches
                 .iter()
-                .all(|b| b["condition"] != json!(cells[1]) || b["result"] == "unresolved")
+                .all(|b| b.condition() != Some(cells[1])
+                    || b.standing() == Some(Standing::Unresolved))
         );
         let assessed = db.snapshot("assessed", [head.id()?].into())?;
         sign(&db, receipt_id, SCOPE, "assessor", 4)?;
@@ -1232,13 +1257,23 @@ fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<
         assert_eq!(carried.applicable_notices, receipt.applicable_notices);
         let assessed = db.snapshot("direct and forwarded reassessment", [signed].into())?;
         for receipt_id in [receipt_id, forwarded] {
-            let pending = db.label(&assessed, receipt_id, "inferred", None, Some(cells[1]))?;
+            let pending = db.label(
+                &assessed,
+                receipt_id,
+                "inferred",
+                LabelSelector::Condition(cells[1]),
+            )?;
             let labeled = db.snapshot("pending label", [assessed.id()?].into())?;
             assert_eq!(
                 db.read(&labeled, pending, "read")?.fields["value"],
                 "unresolved"
             );
-            let label = db.label(&assessed, receipt_id, "inferred", None, Some(cells[0]))?;
+            let label = db.label(
+                &assessed,
+                receipt_id,
+                "inferred",
+                LabelSelector::Condition(cells[0]),
+            )?;
             let labeled = db.snapshot_id("labeled", [assessed.id()?].into())?;
             for (feature, admitted) in [(cells[0], true), (reviews[1], false)] {
                 let request = serde_json::from_value(
@@ -1247,7 +1282,9 @@ fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<
                 "examples":[{"features":[feature],"label":label,"partition":"test"}]}),
                 )?;
                 assert_eq!(
-                    db.training_manifest(&request)?.included.contains(&label),
+                    db.training_manifest(&request)?
+                        .included()
+                        .any(|id| id == label),
                     admitted
                 );
             }
@@ -1259,10 +1296,12 @@ fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<
 #[test]
 fn selecting_a_case_preserves_the_typed_outcome_and_all_attested_origins() -> Result<()> {
     let db = Archive::memory()?;
-    let source = db.blob(b"two tables of a numerical simulation", Id::blob(PUBLIC))?;
+    let source = db
+        .blob(b"two tables of a numerical simulation", Id::blob(PUBLIC))?
+        .id;
     let cells = [
-        db.blob(b"table A", Id::blob(PUBLIC))?,
-        db.blob(b"table B", Id::blob(PUBLIC))?,
+        db.blob(b"table A", Id::blob(PUBLIC))?.id,
+        db.blob(b"table B", Id::blob(PUBLIC))?.id,
     ];
     let target = put(
         &db,
@@ -1353,7 +1392,7 @@ fn selecting_a_case_preserves_the_typed_outcome_and_all_attested_origins() -> Re
                 db.assess_and_deposit(signed, &query(claim, policy, &[wrapper])?)?;
             let assessed = db.snapshot("assessed", [signed].into())?;
             for case in cells {
-                let label = db.label(&assessed, forwarded, origin, None, Some(case));
+                let label = db.label(&assessed, forwarded, origin, LabelSelector::Condition(case));
                 if origin == "observed" {
                     assert!(label.unwrap_err().to_string().contains("declared origin"));
                     continue;
@@ -1461,7 +1500,7 @@ fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence(
         assert!(r.horizon_complete);
         assert_eq!(r.result, Some(expected));
         assert_eq!(r.branches.len(), 2);
-        assert!(r.branches.iter().all(|b| b["result"] == json!(expected)));
+        assert!(r.branches.iter().all(|b| b.standing() == Some(expected)));
         assert_eq!(
             r.argument_evidence[0]
                 .sources

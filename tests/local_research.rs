@@ -1,6 +1,7 @@
 #![cfg(feature = "cli")]
 
 use anyhow::{Result, ensure};
+use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
     evaluation::{QuestionCoverageReason, ReadStatus, assess, default_byte_limit, deposit_receipt},
     fixture,
@@ -62,6 +63,13 @@ fn one_archive_reports_pending_work_and_continues_the_full_snapshot() -> Result<
     fs::create_dir(&other)?;
     assert_eq!(run(&archive, root, &["status"])?["archive"], Value::Null);
     assert!(!archive.exists());
+    run(&archive, root, &["init"])?;
+    let empty = invoke(&archive, root, &["snapshot", "--continue"])?;
+    assert!(!empty.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&empty.stderr)?["code"],
+        "no_full_tip"
+    );
 
     fs::write(root.join("reading.txt"), "original signal")?;
     let original = run(&archive, root, &["capture", "reading.txt", "text/plain"])?;
@@ -142,7 +150,10 @@ fn one_archive_reports_pending_work_and_continues_the_full_snapshot() -> Result<
     let before = fs::read(&archive)?;
     let ambiguous = invoke(&archive, root, &["snapshot", "--continue"])?;
     assert!(!ambiguous.status.success());
-    assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("exactly one full local tip"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ambiguous.stderr)?["code"],
+        "ambiguous_tip"
+    );
     assert_eq!(fs::read(&archive)?, before);
     assert_eq!(
         run(&archive, root, &["snapshot", "research", "--continue"])?,
@@ -155,7 +166,10 @@ fn one_archive_reports_pending_work_and_continues_the_full_snapshot() -> Result<
     )?;
     let competing = invoke(&archive, root, &["snapshot", "research", "--continue"])?;
     assert!(!competing.status.success());
-    assert!(String::from_utf8_lossy(&competing.stderr).contains("exactly one full local tip"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&competing.stderr)?["code"],
+        "ambiguous_tip"
+    );
     assert!(!invoke(&archive, root, &["snapshot"])?.status.success());
     Ok(())
 }
@@ -163,6 +177,38 @@ fn one_archive_reports_pending_work_and_continues_the_full_snapshot() -> Result<
 fn document(root: &Path, archive: &Path, value: Value) -> Result<Value> {
     fs::write(root.join("record.json"), serde_json::to_vec(&value)?)?;
     run(archive, root, &["put", "record.json"])
+}
+
+#[test]
+fn question_view_exposes_the_recorded_question_when_no_title_is_present() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    let db = root.join("research.sqlite");
+    let archive = Archive::open(&db)?;
+    let mut cases = Vec::new();
+    for (fields, expected) in [
+        (
+            json!({"question":"Which material was used?"}),
+            json!("Which material was used?"),
+        ),
+        (
+            json!({"title":"Material study","question":"Which material was used?"}),
+            json!("Material study"),
+        ),
+    ] {
+        let doc = Document::new(Kind::Question, "materials", "study", fields, vec![])?;
+        cases.push((archive.document(&doc, Id::blob(PUBLIC))?, expected));
+    }
+    let head = archive
+        .snapshot_id("recorded questions", Default::default())?
+        .to_string();
+    drop(archive);
+    for (id, expected) in cases {
+        let result = run(&db, root, &["question", &id.to_string(), "--head", &head])?;
+        assert_eq!(result["records"][0]["id"], json!(id));
+        assert_eq!(result["records"][0]["text"], expected);
+    }
+    Ok(())
 }
 
 #[test]
@@ -671,8 +717,25 @@ fn question_shows_nonexecution_and_its_scoped_readback_signer() -> Result<()> {
             (head == &signed).then_some(&signer)
         );
     }
+    let uppercase = json!(identifier(&signer).to_ascii_uppercase());
+    assert_eq!(
+        run(
+            &archive,
+            root,
+            &[
+                "verify",
+                identifier(&signed),
+                identifier(&signature),
+                identifier(&occurrence),
+                "readback",
+                "session",
+                identifier(&uppercase)
+            ]
+        )?,
+        "pass"
+    );
     let other = run(&archive, root, &["keygen", "another.key"])?;
-    for (trusted, expected) in [(&signer, true), (&other, false)] {
+    for (trusted, expected) in [(&signer, true), (&uppercase, true), (&other, false)] {
         let view = run(
             &archive,
             root,
@@ -786,7 +849,7 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
     let root = temporary.path();
     let path: PathBuf = root.join("archive.sqlite");
     let archive = Archive::open(&path)?;
-    let unrelated = archive.blob(b"unrelated observation", Id::blob(PUBLIC))?;
+    let unrelated = archive.blob(b"unrelated observation", Id::blob(PUBLIC))?.id;
     let case = fixture::seed(&archive)?;
     fixture::notice(&archive, case.calibration, 80, 1)?;
     let corrected = archive.snapshot_id("local review", [case.published].into())?;
@@ -859,6 +922,28 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
     );
 
     let original = run(&path, root, &["show", identifier(&head), &receipt])?;
+    let mut repeated = original.clone();
+    let argument = case.queries[2].arguments[0];
+    let query = &mut repeated["fields"]["original_query"];
+    query["arguments"] = json!([argument, argument]);
+    let invalid_query = serde_json::to_vec(query)?;
+    let repeated = document(root, &path, repeated)?;
+    let before_rejection = fs::read(&path)?;
+    for rejected in [
+        invoke_stdin(
+            &path,
+            root,
+            &["assess", identifier(&head), "-"],
+            &invalid_query,
+        )?,
+        invoke(&path, root, &["replay", identifier(&repeated)])?,
+    ] {
+        assert!(!rejected.status.success());
+        let error: Value = serde_json::from_slice(&rejected.stderr)?;
+        assert_eq!(error["code"], "duplicate_argument");
+        assert_eq!(error["argument"], json!(argument));
+    }
+    assert_eq!(fs::read(&path)?, before_rejection);
     let mut obsolete = original.clone();
     obsolete["fields"]["original_transcript"]["obligations"] = json!([]);
     let obsolete = document(root, &path, obsolete)?;
@@ -1054,7 +1139,7 @@ fn assessment_charges_the_scan_and_grant_reads_to_one_byte_limit_on_both_peers()
                 let issued = peer.snapshot("at the limit", [trial.s0].into())?;
                 assert!(peer.replay_assessment(&issued, id)?.matches);
                 assert!(
-                    peer.label(&issued, id, "synthetic", None, None)
+                    peer.label(&issued, id, "synthetic", LabelSelector::Claim)
                         .unwrap_err()
                         .to_string()
                         .contains("budget exhausted")
@@ -1063,6 +1148,369 @@ fn assessment_charges_the_scan_and_grant_reads_to_one_byte_limit_on_both_peers()
         }
     }
     assert_eq!(receipts.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Result<()> {
+    for captured in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let path = root.join("archive.sqlite");
+        let archive = Archive::open(&path)?;
+        let put =
+            |kind, fields, links| fixture::put(&archive, kind, "series", "lab", fields, links);
+        let question = put(Kind::Question, json!({}), vec![])?;
+        let csv = b"sample,value\n1,6\n".as_slice();
+        let data = if captured {
+            archive.capture(csv, "text/csv", 1024, Id::blob(PUBLIC))?
+        } else {
+            archive.blob(csv, Id::blob(PUBLIC))?.id
+        };
+        let rows =
+            json!({"profile":"table-rows","selector":{"ranges":[[1,2]],"columns":["value"]}});
+        let mut source = link("source-input", data);
+        source.qualifier = rows.to_string();
+        let observation = put(
+            Kind::Occurrence,
+            json!({}),
+            vec![link("question", question), source],
+        )?;
+        let old = archive.snapshot_id("measurements", Default::default())?;
+        let evidence = archive
+            .blob(b"row 1 was transcribed twice", Id::blob(PUBLIC))?
+            .id;
+        let notice = put(
+            Kind::Notice,
+            json!({"action":"correct-input","reason":"transcription error","coverage":rows}),
+            vec![link("source-version", data), link("evidence", evidence)],
+        )?;
+        let signature = fixture::sign(&archive, notice, "lab", "input-correction", 1)?;
+        let key = hex::encode(fixture::fixture_key(1).verifying_key().to_bytes());
+        let policy = fixture::put(
+            &archive,
+            Kind::Policy,
+            "series",
+            "research-policy",
+            json!({"input_correction_keys":{"lab":{(data.to_string()):[key]}}}),
+            vec![],
+        )?;
+        let corrected = archive.snapshot_id("measurements", [old].into())?;
+        let impact = archive.impact_head(corrected, notice, 100, Some(policy))?;
+        assert_eq!(impact.correction_authority, Some(signature));
+        assert_eq!(impact.by_kind["occurrence"], [observation].into());
+        let inspect = |head: Id, budget| {
+            run(
+                &path,
+                root,
+                &[
+                    "question",
+                    &question.to_string(),
+                    "--head",
+                    &head.to_string(),
+                    "--budget",
+                    budget,
+                ],
+            )
+        };
+        for (head, expected) in [(old, false), (corrected, true)] {
+            let report = inspect(head, "100")?;
+            assert_eq!(report["limited_coverage"], false);
+            let records = report["records"].as_array().unwrap();
+            assert!(records.iter().any(|r| r["id"] == json!(observation)));
+            assert_eq!(records.iter().any(|r| r["id"] == json!(notice)), expected);
+        }
+        let limited = inspect(corrected, "1")?;
+        assert_eq!(limited["limited_coverage"], true);
+        // Reading the descriptor costs a record. The raw blob instead reaches the backlink scan.
+        let expected_limit = if captured {
+            "record_budget"
+        } else {
+            "candidate_budget"
+        };
+        assert!(
+            limited["coverage_reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(expected_limit))
+        );
+
+        // The CSV is either the cited blob or the descriptor's only chunk.
+        let payload = Id::blob(csv);
+        archive.withdraw(payload)?;
+        let withdrawn = archive.snapshot_id("measurements", [corrected].into())?;
+        let report = inspect(withdrawn, "100")?;
+        assert_eq!(report["limited_coverage"], true);
+        assert_eq!(report["unavailable_inputs"], json!([payload]));
+        assert!(
+            report["coverage_reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("unavailable_input"))
+        );
+        let records = report["records"].as_array().unwrap();
+        assert!(records.iter().any(|r| r["id"] == json!(observation)));
+        assert!(records.iter().any(|r| r["id"] == json!(notice)));
+    }
+    Ok(())
+}
+
+#[test]
+fn select_reports_unavailable_inputs_and_retries_at_a_complete_snapshot() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("archive.sqlite");
+    let archive = Archive::open(&path)?;
+    let put = |kind, fields, links| fixture::put(&archive, kind, "series", "lab", fields, links);
+    let before_question = archive.snapshot_id("empty", Default::default())?;
+    let question = put(
+        Kind::Question,
+        json!({"objective":"loss","loss_unit":"points","losses":[[0,10],[10,0]],"prior_masses":[1,1]}),
+        vec![],
+    )?;
+    let plan = json!({"action_type":"observation","objective":"loss","costs":{},
+        "observation_model":{"losses":[[0,10],[10,0]],"joint_masses":[[1,0],[0,1]],
+        "loss_unit":"points","acquisition_cost":1}});
+    let first = put(Kind::Plan, plan.clone(), vec![link("question", question)])?;
+    let original = archive.snapshot_id("plans", Default::default())?;
+    let source = Id::blob(b"calibration");
+    let second = put(
+        Kind::Plan,
+        plan,
+        vec![link("question", question), link("source-input", source)],
+    )?;
+    let incomplete = archive.snapshot_id("plans", [original].into())?;
+    let request = json!({"question":question,"proposals":[first,second],"ceilings":{},
+        "objective":"loss","loss_unit":"points"});
+    fs::write(root.join("request.json"), serde_json::to_vec(&request)?)?;
+    for (head, missing) in [
+        (before_question, question),
+        (original, second),
+        (incomplete, source),
+    ] {
+        let before = run(&path, root, &["status"])?;
+        let failed = invoke(&path, root, &["select", &head.to_string(), "request.json"])?;
+        assert!(!failed.status.success());
+        let error: Value = serde_json::from_slice(&failed.stderr)?;
+        assert_eq!(error["code"], "selection_inputs_unavailable");
+        assert_eq!(error["inputs"], json!([missing]));
+        assert_eq!(run(&path, root, &["status"])?, before);
+    }
+    archive.blob(b"calibration", Id::blob(PUBLIC))?;
+    let complete = archive.snapshot_id("plans", [incomplete].into())?;
+    let mut invalid = request.clone();
+    invalid["question"] = json!(first);
+    let rejected = invoke_stdin(
+        &path,
+        root,
+        &["select", &complete.to_string(), "-"],
+        &serde_json::to_vec(&invalid)?,
+    )?;
+    assert!(!rejected.status.success());
+    assert_ne!(
+        serde_json::from_slice::<Value>(&rejected.stderr)?["code"],
+        "selection_inputs_unavailable"
+    );
+    for field in ["loss_unit", "objective"] {
+        let mut wrong = request.clone();
+        wrong[field] = json!("unregistered");
+        let before = fs::read(&path)?;
+        let failed = invoke_stdin(
+            &path,
+            root,
+            &["select", &complete.to_string(), "-"],
+            &serde_json::to_vec(&wrong)?,
+        )?;
+        assert!(!failed.status.success());
+        let error: Value = serde_json::from_slice(&failed.stderr)?;
+        assert_eq!(error["code"], "selection_request_mismatch");
+        assert_eq!(error["field"], field);
+        assert_eq!(fs::read(&path)?, before);
+    }
+    let selection = run(
+        &path,
+        root,
+        &["select", &complete.to_string(), "request.json"],
+    )?;
+    let result = archive.snapshot_id("plans", [complete].into())?;
+    let shown = run(
+        &path,
+        root,
+        &["show", &result.to_string(), identifier(&selection)],
+    )?;
+    assert_eq!(shown["fields"]["status"], "selected");
+    Ok(())
+}
+
+#[test]
+fn label_selectors_are_exclusive_at_every_horizon_and_on_training_readback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("labels.sqlite");
+    let archive = Archive::open(&path)?;
+    let case = fixture::seed(&archive)?;
+    let mut query = case.queries[2].clone();
+    query.budget = 8;
+    let (partial, receipt) = archive.assess_and_deposit(case.s0, &query)?;
+    assert!(!receipt.horizon_complete);
+    let view = archive.snapshot("receipts", [case.published].into())?;
+    for id in [partial, case.receipts[2]] {
+        let before = fs::read(&path)?;
+        let failed = invoke(
+            &path,
+            root,
+            &[
+                "label",
+                &view.id()?.to_string(),
+                &id.to_string(),
+                "synthetic",
+                "--check",
+                "arithmetic replay",
+                "--condition",
+                &case.calibration.to_string(),
+            ],
+        )?;
+        assert!(!failed.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&failed.stderr)?["code"],
+            "invalid_label_selector"
+        );
+        assert_eq!(fs::read(&path)?, before);
+    }
+
+    // Reconstruct a label accepted by the former writer on an incomplete horizon.
+    let check = archive.label(
+        &view,
+        partial,
+        "synthetic",
+        LabelSelector::Check("arithmetic replay"),
+    )?;
+    let labels = archive.snapshot("labels", [view.id()?].into())?;
+    let mut mixed = archive.read(&labels, check, "read")?;
+    assert_eq!(mixed.fields["value"], "unknown");
+    mixed.inputs.push(link("condition", case.calibration));
+    let mixed = archive.document(&mixed, Id::blob(PUBLIC))?;
+    let head = archive.snapshot_id("historical labels", [labels.id()?].into())?;
+    let plan = archive
+        .read(&view, query.arguments[0], "read")?
+        .one("plan")?;
+    for standing in ["historical", "current"] {
+        let request = json!({"feature_cutoff":case.feature_cutoff, "label_head":head,
+            "policy":case.policy, "examples":[{"features":[plan], "label":mixed, "partition":"train"}],
+            "standing":standing, "independent_roles":[], "binary":false});
+        let output = invoke_stdin(&path, root, &["train", "-"], &serde_json::to_vec(&request)?)?;
+        assert!(output.status.success());
+        let training: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(
+            training["rows"][0]["rejection"]["code"],
+            "invalid_label_selector"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn question_distinguishes_external_and_malformed_assessments_from_native_reports() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("question.sqlite");
+    let archive = Archive::open(&path)?;
+    let put =
+        |kind, fields, links| fixture::put(&archive, kind, "field survey", "study", fields, links);
+    let policy = fixture::put(
+        &archive,
+        Kind::Policy,
+        "review",
+        "research-policy",
+        json!({"keys":{}}),
+        vec![],
+    )?;
+    let question = put(
+        Kind::Question,
+        json!({"title":"What does the survey establish?"}),
+        vec![],
+    )?;
+    let claim = put(
+        Kind::Claim,
+        json!({"predicate":"raw-change-above","threshold":10,"unit":"um"}),
+        vec![link("question", question)],
+    )?;
+    let reading = put(
+        Kind::Occurrence,
+        json!({"positions":[0,20],"unit":"um"}),
+        vec![],
+    )?;
+    let argument = put(
+        Kind::Argument,
+        json!({"method":"recorded-difference"}),
+        vec![link("claim", claim), link("reading", reading)],
+    )?;
+    let original = archive.snapshot_id("original", Default::default())?;
+    let q = serde_json::from_value(
+        json!({"target":claim,"arguments":[argument],"policy":policy,"budget":100}),
+    )?;
+    let (native, _) = archive.assess_and_deposit(original, &q)?;
+    let head = archive.snapshot("receipt", [original].into())?;
+    let valid = archive.read(&head, native, "read")?;
+    let mut reports = vec![(native, "native")];
+    let task = json!({"key":{"code":"review"},"message":"Review the evidence"});
+    for (path, value) in [
+        ("/open_tasks", json!([task, task])),
+        ("/argument_evidence/0/checks/end", json!(99)),
+        ("/argument_evidence/0/branches/end", json!(99)),
+        ("/argument_evidence/0/branches/end", json!(0)),
+    ] {
+        let mut malformed = valid.clone();
+        *malformed
+            .fields
+            .get_mut("original_transcript")
+            .unwrap()
+            .pointer_mut(path)
+            .unwrap() = value;
+        reports.push((
+            archive.document(&malformed, Id::blob(PUBLIC))?,
+            "invalid_native",
+        ));
+    }
+    let mut incomplete = valid.clone();
+    incomplete.fields.get_mut("original_transcript").unwrap()["unscanned_records_from"] =
+        json!(argument);
+    reports.push((
+        archive.document(&incomplete, Id::blob(PUBLIC))?,
+        "invalid_native",
+    ));
+    let external = put(
+        Kind::Assessment,
+        json!({"predicate":"observed","result":"unresolved"}),
+        vec![link("claim", claim)],
+    )?;
+    let head = archive.snapshot_id("reports", [head.id()?].into())?;
+    let view = run(
+        &path,
+        root,
+        &[
+            "question",
+            &question.to_string(),
+            "--head",
+            &head.to_string(),
+        ],
+    )?;
+    assert_eq!(view["coverage_reasons"], json!([]));
+    assert_eq!(view["limited_coverage"], false);
+    reports.push((external, "external"));
+    for (id, status) in reports {
+        let record = view["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == json!(id))
+            .unwrap();
+        assert_eq!(record["assessment_status"], status);
+        assert_eq!(
+            record["reported_standing"].as_str(),
+            (id == native).then_some("supported")
+        );
+    }
     Ok(())
 }
 
@@ -1122,10 +1570,12 @@ fn receipt_limits_and_strict_replay_share_the_same_cli_contract() -> Result<()> 
     let public = Id::blob(PUBLIC);
     let case = fixture::seed(&archive)?;
     let mut query = case.queries[2].clone();
-    let evidence = archive.blob(b"Independent measurement evidence", public)?;
+    let evidence = archive
+        .blob(b"Independent measurement evidence", public)?
+        .id;
     let mut argument = archive.read_head(case.s0, query.arguments[0], "read")?;
     argument.inputs.push(link("evidence", evidence));
-    query.arguments = vec![archive.document(&argument, public)?];
+    query.arguments = archive.document(&argument, public)?.into();
     let snapshot = archive.snapshot("receipt budget", Default::default())?;
     let head = snapshot.id()?.to_string();
     let transcript = assess(&archive, &snapshot, &query)?;
@@ -1203,6 +1653,23 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
     let head = snapshot.id()?.to_string();
     let target = claim.to_string();
     let before = fs::read(&path)?;
+    let page = run(&path, root, &["discover", &head, "--budget", "3"])?;
+    let graph = run(&path, root, &["explain", &head, &target, "--budget", "3"])?;
+    assert_eq!(page["after"], graph["unscanned"]["after"]);
+    let cursor = page["after"].as_str().unwrap();
+    let next = run(
+        &path,
+        root,
+        &["discover", &head, "--budget", "3", "--after", cursor],
+    )?;
+    let graph = run(
+        &path,
+        root,
+        &[
+            "explain", &head, &target, "--budget", "3", "--after", cursor,
+        ],
+    )?;
+    assert_eq!(next["after"], graph["unscanned"]["after"]);
     for purpose in ["read", "train"] {
         let mut after = None;
         let mut seen = 0;
@@ -1218,7 +1685,8 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
                 purpose,
             ];
             let mut command = args.to_vec();
-            let cursor = after.map(|id: Id| id.to_string());
+            let cursor =
+                after.map(|cursor: naome_protocol::store::RecordCursor| cursor.to_string());
             if let Some(cursor) = &cursor {
                 command.extend(["--after", cursor]);
             }
@@ -1242,13 +1710,21 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
         assert!(finished);
         assert_eq!(seen, usize::from(purpose == "train"));
     }
+    let zero = invoke(&path, root, &["explain", &head, &target, "--budget", "0"])?;
+    assert!(!zero.status.success());
+    assert!(String::from_utf8_lossy(&zero.stderr).contains("positive page budget"));
+    assert!(
+        archive
+            .argument_graph(&snapshot, claim, "read", 0, 32)
+            .is_err()
+    );
     let invalid = invoke(
         &path,
         root,
         &["explain", &head, &target, "--after", &public.to_string()],
     )?;
     assert!(!invalid.status.success());
-    assert!(String::from_utf8_lossy(&invalid.stderr).contains("cursor is outside"));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("scan cursor"));
     assert_eq!(fs::read(&path)?, before);
     Ok(())
 }
@@ -1391,33 +1867,16 @@ fn blob_reports_withdrawal_for_inline_and_extent_payloads_after_reopen() -> Resu
     for size in [32, naome_protocol::store::custody::BLOCK + 1] {
         let data = vec![21; size];
         fs::write(root.join("bytes"), &data)?;
-        let id = run(&path, root, &["blob", "bytes"])?;
+        let id = Id::blob(&data).to_string();
         let reported = |availability| json!({"id": id, "availability": availability});
-        assert_eq!(
-            run(&path, root, &["blob", "bytes", "--status"])?,
-            reported("available")
-        );
-        assert!(
-            invoke(&path, root, &["withdraw", identifier(&id)])?
-                .status
-                .success()
-        );
-        let failed = invoke(&path, root, &["blob", "bytes"])?;
-        assert!(!failed.status.success() && failed.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&failed.stderr).contains(identifier(&id)));
-        assert_eq!(
-            run(&path, root, &["blob", "bytes", "--status"])?,
-            reported("withdrawn")
-        );
+        assert_eq!(run(&path, root, &["blob", "bytes"])?, reported("available"));
+        assert!(invoke(&path, root, &["withdraw", &id])?.status.success());
+        assert_eq!(run(&path, root, &["blob", "bytes"])?, reported("withdrawn"));
         let wrong_access = Id::blob(READ_ONLY).to_string();
         assert!(
-            !invoke(
-                &path,
-                root,
-                &["blob", "bytes", "--status", "--access", &wrong_access]
-            )?
-            .status
-            .success()
+            !invoke(&path, root, &["blob", "bytes", "--access", &wrong_access])?
+                .status
+                .success()
         );
     }
     Ok(())
@@ -1442,7 +1901,7 @@ fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_pa
             "custody",
             "capture",
             "lab",
-            identifier(&stream),
+            identifier(&stream["id"]),
             "part",
             "--parent",
             head,
@@ -1482,7 +1941,7 @@ fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_pa
             "custody",
             "capture",
             "lab",
-            identifier(&stream),
+            identifier(&stream["id"]),
             "part",
             "--parent",
             head,
@@ -1498,7 +1957,7 @@ fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_pa
     assert_eq!(continued["start_offset"], BLOCK);
     assert_eq!(continued["end_offset"], BLOCK + 3);
     let final_head = identifier(&continued["head"]);
-    let stream: Id = identifier(&stream).parse()?;
+    let stream: Id = identifier(&stream["id"]).parse()?;
     let read = Archive::open_for_read(&db)?;
     assert_eq!(read.custody_range(head.parse()?, stream, 0, 3)?, b"abc");
     assert!(read.custody_range(head.parse()?, stream, 0, 4).is_err());
@@ -1709,7 +2168,7 @@ fn paged_import_quota_and_cancel_survive_reopen_and_protect_shared_bytes() -> Re
     let mut data = BTreeMap::new();
     for n in 0..6u8 {
         let bytes = vec![n; 1024];
-        data.insert(source.blob(&bytes, public)?, bytes);
+        data.insert(source.blob(&bytes, public)?.id, bytes);
     }
     let ids: Vec<_> = data.keys().copied().collect();
     let first = source.seal_members(

@@ -7,7 +7,7 @@ pub use search::{FindArguments, LocalSearch, PrepareSearchArguments, SearchReque
 
 use crate::{
     evaluation, executor, fixture, kit, learning,
-    profile::{self, Document, Kind, PUBLIC},
+    profile::{self, Document, Kind, PUBLIC, PublicKey},
     store::{Archive, Bundle},
     wire::{Id, MAX_BYTES, Record},
 };
@@ -61,8 +61,21 @@ impl ConformanceLimits {
         })
     }
 
-    fn identified<T: DeserializeOwned>(&self, path: &Path) -> Result<(T, Id)> {
-        let bytes = self.file(path)?;
+    fn suite_file(
+        &self,
+        directory: &crate::conformance::SuiteDirectory,
+        name: &str,
+    ) -> Result<Vec<u8>> {
+        read_limited(directory.file(name)?, self.max_bytes)
+            .with_context(|| format!("reading {name} with --max-bytes {}", self.max_bytes))
+    }
+
+    fn identified<T: DeserializeOwned>(
+        &self,
+        directory: &crate::conformance::SuiteDirectory,
+        name: &str,
+    ) -> Result<(T, Id)> {
+        let bytes = self.suite_file(directory, name)?;
         Ok((serde_json::from_slice(&bytes)?, Id::blob(&bytes)))
     }
 }
@@ -125,6 +138,8 @@ pub enum ArchiveCommand {
         model: PathBuf,
     },
     /// Select an observational plan under an explicit objective and unit-specific ceilings.
+    /// The request must match the registered objective and loss unit. A selection_request_mismatch
+    /// identifies the field and prevents deposit. Each proposal in a valid request receives a score or reason.
     Select {
         head: Id,
         /// JSON request file, or - for standard input.
@@ -135,15 +150,12 @@ pub enum ArchiveCommand {
         head: Id,
         /// JSON request file, or - for standard input.
         request: PathBuf,
-        public_key: String,
+        public_key: PublicKey,
         witness_key: PathBuf,
     },
-    /// Deposit exact payload bytes. Print their ID on success or report a prior withdrawal.
+    /// Deposit exact payload bytes and return their ID and local availability.
     Blob {
         file: PathBuf,
-        /// Return the ID and local availability as JSON, including for a withdrawn blob.
-        #[arg(long)]
-        status: bool,
         #[arg(long)]
         access: Option<Id>,
     },
@@ -166,7 +178,8 @@ pub enum ArchiveCommand {
         source: Option<String>,
         #[arg(long)]
         parent: Vec<Id>,
-        /// Continue the sole full local tip, inferring the source if omitted.
+        /// Continue the sole full local tip, inferring the source if omitted. On no_full_tip,
+        /// create a full snapshot. On ambiguous_tip, choose a source or an explicit parent.
         #[arg(long = "continue", conflicts_with_all = ["parent", "root"])]
         continue_tip: bool,
         /// Select an object and its transitive inputs. Repeat for multiple roots.
@@ -185,6 +198,8 @@ pub enum ArchiveCommand {
     /// Readback attestations identify signatures valid under the named key. The recipient decides
     /// which signers to trust. Chunk availability reports read access at this snapshot within the
     /// scan budget. Materialize the file to verify its complete contents.
+    /// assessment_status distinguishes external, native and invalid_native assessment reports.
+    /// Native status describes a readable report. Use replay to verify it.
     /// coverage_reasons reports candidate_budget, record_budget or dependency_budget when
     /// --budget limits the result, byte_budget at the fixed byte limit, and
     /// unavailable_record or unavailable_input when data cannot be read.
@@ -206,8 +221,9 @@ pub enum ArchiveCommand {
         subject: Option<String>,
         #[arg(long)]
         scope: Option<String>,
-        #[arg(long)]
-        after: Option<Id>,
+        /// Resume after the last examined record using the returned cursor.
+        #[arg(long, value_name = "HEAD/RECORD")]
+        after: Option<crate::store::RecordCursor>,
         #[arg(long, default_value_t = 100)]
         budget: usize,
     },
@@ -229,8 +245,8 @@ pub enum ArchiveCommand {
         head: Id,
         id: Id,
         /// Resume the record scan at the same snapshot.
-        #[arg(long)]
-        after: Option<Id>,
+        #[arg(long, value_name = "HEAD/RECORD")]
+        after: Option<crate::store::RecordCursor>,
         #[arg(long, default_value_t = 1000)]
         budget: usize,
         #[arg(long, default_value_t = 32)]
@@ -241,6 +257,7 @@ pub enum ArchiveCommand {
     /// Save an assessment receipt with checked query limits.
     ///
     /// The query accepts a step budget up to 100,000 and a combined scan, origin lookup and source-permission byte limit up to 64 MiB.
+    /// List each argument once, in evaluation order. Repeated IDs return duplicate_argument.
     /// The evaluator applies that step budget to notice discovery and to each argument separately.
     Assess {
         head: Id,
@@ -319,13 +336,10 @@ pub enum ArchiveCommand {
         #[arg(long)]
         access: Option<Id>,
     },
-    /// Trace a correction through labels, manifests and descendants.
+    /// Trace a correction. The report separates unresolved IDs from the unscanned snapshot suffix.
     Impact {
         head: Id,
         notice: Id,
-        /// Report the unscanned range separately from unresolved dependency IDs.
-        #[arg(long)]
-        compact: bool,
         /// Check cross-archive identity or input correction authority under a recipient policy.
         #[arg(long)]
         policy: Option<Id>,
@@ -338,9 +352,10 @@ pub enum ArchiveCommand {
         head: Id,
         /// JSON request file, or - for standard input.
         request: PathBuf,
-        controller_key: String,
+        controller_key: PublicKey,
     },
-    /// Derive a scoped learning label from an immutable receipt.
+    /// Derive a claim, check or conditional label from an immutable receipt.
+    /// Supplying both --check and --condition returns invalid_label_selector.
     Label {
         head: Id,
         receipt: Id,
@@ -352,6 +367,7 @@ pub enum ArchiveCommand {
         condition: Option<Id>,
     },
     /// Extract a dated, permission-checked training manifest.
+    /// Returns one row per requested example in input order. Rejected rows include a reason code.
     Train {
         /// JSON request file, or - for standard input.
         request: PathBuf,
@@ -379,7 +395,7 @@ pub enum ArchiveCommand {
         target: Id,
         role: String,
         scope: String,
-        public_key: String,
+        public_key: PublicKey,
     },
     /// Allocate this unit's capacity once in this archive. Sign the returned reservation_ledger
     /// into each execution authority. Independent writable archives require disjoint allocations.
@@ -389,7 +405,7 @@ pub enum ArchiveCommand {
         head: Id,
         /// JSON request file, or - for standard input.
         request: PathBuf,
-        public_key: String,
+        public_key: PublicKey,
     },
     /// Reconcile an ambiguous attempt against a signed occurrence witness.
     Readback {
@@ -397,7 +413,7 @@ pub enum ArchiveCommand {
         attempt: String,
         occurrence: Id,
         signature: Id,
-        public_key: String,
+        public_key: PublicKey,
     },
     /// Revoke a local executor authority.
     Revoke { authority: Id },
@@ -446,8 +462,25 @@ fn unix_time() -> Result<u64> {
 
 /// The same failure envelope is used on CLI stderr and in a search-session response.
 pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
+    if let Some(condition) =
+        error.downcast_ref::<crate::investigation::SelectionInputsUnavailable>()
+    {
+        return json!({
+            "code": "selection_inputs_unavailable",
+            "inputs": condition.inputs,
+            "error": format!("{error:#}"),
+        });
+    }
+    if let Some(field) = error.downcast_ref::<crate::investigation::SelectionRequestMismatch>() {
+        return json!({"code": "selection_request_mismatch", "field": field, "error": format!("{error:#}")});
+    }
+    if let Some(duplicate) = error.downcast_ref::<evaluation::DuplicateArgument>() {
+        return json!({"code": "duplicate_argument", "argument": duplicate.0, "error": format!("{error:#}")});
+    }
     let code = if let Some(condition) = error.downcast_ref::<crate::store::ArchiveError>() {
         json!(condition)
+    } else if error.is::<learning::InvalidLabelSelector>() {
+        json!(learning::RejectionCode::InvalidLabelSelector)
     } else if error.is::<clap::Error>() {
         json!("invalid_arguments")
     } else if error
@@ -523,7 +556,8 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             limits,
             work,
         } => {
-            let cases = serde_json::from_slice(&limits.file(&directory.join("cases.json"))?)?;
+            let directory = crate::conformance::SuiteDirectory::open(&directory)?;
+            let cases = serde_json::from_slice(&limits.suite_file(&directory, "cases.json")?)?;
             let report = crate::conformance::report(
                 &directory,
                 &cases,
@@ -539,9 +573,10 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             expected_suite,
             limits,
         } => {
-            ensure!(directory.is_dir(), "expected a conformance suite directory");
-            let (cases, cases_id) = limits.identified(&directory.join("cases.json"))?;
-            let (expected, evidence_id) = limits.identified(&directory.join("evidence.json"))?;
+            let directory = crate::conformance::SuiteDirectory::open(&directory)
+                .context("expected a conformance suite directory")?;
+            let (cases, cases_id) = limits.identified(&directory, "cases.json")?;
+            let (expected, evidence_id) = limits.identified(&directory, "evidence.json")?;
             let suite_id = crate::conformance::suite_id(
                 &directory,
                 &cases,
@@ -572,7 +607,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             windows_key::publish_seed(&path, &seed)?;
             #[cfg(not(windows))]
             output(&path, &seed)?;
-            print(hex::encode(key.verifying_key().to_bytes()))
+            print(PublicKey::from(key.verifying_key()))
         }
         ArchiveCommand::Value { model } => {
             print(input::<crate::investigation::ObservationModel>(&model)?.evaluate()?)
@@ -615,7 +650,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
         }
         ArchiveCommand::Select { head, request } => {
             let db = open()?;
-            print(db.select(&db.head(head)?, &input(&request)?)?)
+            print(db.select_at(head, &input(&request)?)?)
         }
         ArchiveCommand::Execute {
             head,
@@ -652,22 +687,8 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             print(head)
         }
         ArchiveCommand::Heads => print(reader()?.releases()?),
-        ArchiveCommand::Blob {
-            file,
-            access,
-            status,
-        } => {
-            let (id, availability) =
-                open()?.store_blob(&load(&file, MAX_BYTES)?, access.unwrap_or(public))?;
-            if status {
-                print(json!({"id": id, "availability": availability}))
-            } else {
-                ensure!(
-                    availability == crate::store::ObjectAvailability::Available,
-                    "blob {id} was withdrawn locally"
-                );
-                print(id)
-            }
+        ArchiveCommand::Blob { file, access } => {
+            print(open()?.blob(&load(&file, MAX_BYTES)?, access.unwrap_or(public))?)
         }
         ArchiveCommand::Wire { file } => {
             let db = open()?;
@@ -793,7 +814,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             query,
             explain_warrants,
         } => {
-            let q = input(&query)?;
+            let q = evaluation::Query::try_from(input::<evaluation::QueryInput>(&query)?)?;
             evaluation::check_receipt_budget(&q)?;
             let db = open()?;
             let (id, r) = db.assess_and_deposit(head, &q)?;
@@ -982,8 +1003,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             notice,
             policy,
             budget,
-            compact,
-        } => print(reader()?.impact_head(head, notice, budget, policy, compact)?),
+        } => print(reader()?.impact_head(head, notice, budget, policy)?),
         ArchiveCommand::Adopt {
             head,
             request,
@@ -999,14 +1019,9 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             check,
             condition,
         } => {
+            let selector = learning::LabelSelector::from_parts(check.as_deref(), condition)?;
             let db = open()?;
-            print(db.label(
-                &db.head(head)?,
-                receipt,
-                &origin,
-                check.as_deref(),
-                condition,
-            )?)
+            print(db.label(&db.head(head)?, receipt, &origin, selector)?)
         }
         ArchiveCommand::Train { request } => {
             print(open()?.training_manifest(&input::<learning::TrainingRequest>(&request)?)?)

@@ -1,6 +1,7 @@
 #![cfg(feature = "cli")]
 
 use anyhow::Result;
+use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
     evaluation::{self, Query, Standing, Status},
     fixture::{self, put},
@@ -169,15 +170,18 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
     let trial = fixture::seed(&sender)?;
     let public = Id::blob(PUBLIC);
     let readonly = Id::blob(READ_ONLY);
-    let scoped = sender.blob(br#"{"purposes":["read","train"],"training":{"project":"optics","not_before":0,"expires":4102444800},"version":1}"#, public)?;
+    let scoped = sender.blob(br#"{"purposes":["read","train"],"training":{"project":"optics","not_before":0,"expires":4102444800},"version":1}"#, public)?.id;
     let key = fixture::fixture_key(3);
-    let signers = [hex::encode(key.verifying_key().to_bytes())].into();
+    let signers = [naome_protocol::profile::PublicKey::from(
+        key.verifying_key(),
+    )]
+    .into();
     let mut restricted_query = trial.queries[0].clone();
     let original = sender.head(trial.s0)?;
     let argument = sender.read(&original, restricted_query.arguments[0], "read")?;
     let restricted_arg = sender.document(&argument, readonly)?;
     fixture::sign(&sender, restricted_arg, &argument.scope, "data-origin", 7)?;
-    restricted_query.arguments = vec![restricted_arg];
+    restricted_query.arguments = restricted_arg.into();
     let evidence = sender.snapshot_id("read-only argument", [trial.s0].into())?;
     let restricted_receipt = sender.assess_and_deposit(evidence, &restricted_query)?.0;
     let source = sender.snapshot("projection source", [trial.published].into())?;
@@ -299,7 +303,7 @@ fn stability_evidence_matches_the_measured_event_and_mode() -> Result<()> {
             .unwrap()
             .target = record;
         let q = Query {
-            arguments: vec![db.document(&measured, Id::blob(PUBLIC))?],
+            arguments: db.document(&measured, Id::blob(PUBLIC))?.into(),
             ..query.clone()
         };
         let head = db.snapshot("stability observation", [case.s0].into())?;
@@ -318,7 +322,7 @@ fn stability_evidence_matches_the_measured_event_and_mode() -> Result<()> {
         };
         assert_eq!(r.result, Some(expected), "{fields}");
         if warranted {
-            assert_eq!(r.branches[0]["joint"], json!([230, 280]));
+            assert_eq!(json!(r.branches[0])["joint"], json!([230, 280]));
         } else {
             assert!(r.branches.is_empty(), "{fields}");
         }
@@ -346,7 +350,7 @@ fn signed_hulls_preserve_the_measurement_context_through_reprojection() -> Resul
             assert_eq!(doc.field::<String>("mode")?, "axial");
         }
         let (id, scored) = receiver.assess_and_deposit(head, q)?;
-        assert_eq!(scored.branches[0]["score"], "pass");
+        assert_eq!(json!(scored.branches[0])["score"], "pass");
         let issued = receiver.snapshot("scored disclosure", [head].into())?;
         assert!(receiver.replay_assessment(&issued, id)?.matches);
         for (field, other) in [("event", json!(2)), ("mode", json!("radial"))] {
@@ -367,7 +371,7 @@ fn signed_hulls_preserve_the_measurement_context_through_reprojection() -> Resul
                 &checked,
                 &Query {
                     target,
-                    arguments: vec![arg],
+                    arguments: arg.into(),
                     ..q.clone()
                 },
             )?;
@@ -481,7 +485,7 @@ fn full_exchange_is_reproducible_from_reopened_databases() -> Result<()> {
     let qs: Vec<Query> = serde_json::from_value(results["native_queries"].clone())?;
     let r = evaluation::assess(&west, &s1, &qs[2])?;
     assert_eq!(r.result, Some(Standing::Refuted));
-    assert_eq!(r.branches[0]["joint"], json!([150, 200]));
+    assert_eq!(json!(r.branches[0])["joint"], json!([150, 200]));
     let old = west.head(serde_json::from_value(results["fixture"]["s0"].clone())?)?;
     let original: Vec<Query> = serde_json::from_value(results["fixture"]["queries"].clone())?;
     assert_eq!(
@@ -514,7 +518,7 @@ fn full_exchange_is_reproducible_from_reopened_databases() -> Result<()> {
         message.as_bytes(),
         &ed25519_dalek::Signature::from_slice(&signature)?,
     )?;
-    let trusted = [public].into();
+    let trusted = [public.parse()?].into();
     profile::verify_attestation(
         &sig,
         id,
@@ -559,12 +563,12 @@ fn measurement_uses_the_declared_guarantee_unit() -> Result<()> {
             .find(|e| e.role == "guarantee")
             .unwrap()
             .target = id;
-        query.arguments = vec![archive.document(&argument, public)?];
+        query.arguments = archive.document(&argument, public)?.into();
         let inventory = archive.snapshot("measurement", [case.s0].into())?;
         let receipt = evaluation::assess(&archive, &inventory, &query)?;
         assert_eq!(receipt.result, Some(standing), "{unit}");
         if let Some(bounds) = joint {
-            assert_eq!(receipt.branches[0]["joint"], json!(bounds));
+            assert_eq!(json!(receipt.branches[0])["joint"], json!(bounds));
         } else {
             assert!(receipt.branches.is_empty());
             assert!(receipt.obligations().iter().any(|s| s.contains("unit")));
@@ -594,7 +598,7 @@ fn calibrated_bounds_require_the_event_named_by_the_claim() -> Result<()> {
             .find(|edge| edge.role == "claim")
             .unwrap()
             .target = q.target;
-        q.arguments = vec![db.document(&argument, Id::blob(PUBLIC))?];
+        q.arguments = db.document(&argument, Id::blob(PUBLIC))?.into();
         let snapshot = db.snapshot("event-bound claim", [case.s0].into())?;
         assert_eq!(
             evaluation::assess(&db, &snapshot, &q)?.result,
@@ -622,7 +626,7 @@ fn partition_rivals_scope_unknown_and_budget() -> Result<()> {
     fixture::notice(&a, i.calibration, 10, 2)?;
     let only_m = a.snapshot("east", [i.s0].into())?;
     assert_eq!(
-        evaluation::assess(&a, &only_m, &q)?.branches[0]["joint"],
+        json!(evaluation::assess(&a, &only_m, &q)?.branches[0])["joint"],
         json!([220, 270])
     );
     let n = fixture::notice(&a, i.calibration, 80, 1)?;
@@ -685,7 +689,7 @@ fn exclusive_calibrations_keep_conditional_verdicts_scoped_after_exchange() -> R
         let signed = recipient.snapshot("signed judgement", [head.id()?].into())?;
         for args in [vec![forward], vec![q.arguments[0], forward]] {
             let query = Query {
-                arguments: args,
+                arguments: args.try_into()?,
                 ..q.clone()
             };
             let (delegated_id, delegated) = recipient.assess_and_deposit(signed.id()?, &query)?;
@@ -693,8 +697,12 @@ fn exclusive_calibrations_keep_conditional_verdicts_scoped_after_exchange() -> R
             assert!(recipient.replay_local_assessment(delegated_id)?.matches);
             let assessed = recipient.snapshot("forwarded judgement", [signed.id()?].into())?;
             for (condition, side) in [(first, side_a), (second, side_b)] {
-                let label =
-                    recipient.label(&assessed, delegated_id, "synthetic", None, Some(condition))?;
+                let label = recipient.label(
+                    &assessed,
+                    delegated_id,
+                    "synthetic",
+                    LabelSelector::Condition(condition),
+                )?;
                 let labels = recipient.snapshot("conditional labels", [assessed.id()?].into())?;
                 assert_eq!(
                     recipient.read(&labels, label, "read")?.fields["value"],
@@ -707,7 +715,12 @@ fn exclusive_calibrations_keep_conditional_verdicts_scoped_after_exchange() -> R
             (Some(first), side_a),
             (Some(second), side_b),
         ] {
-            let label = recipient.label(&head, id, "synthetic", None, condition)?;
+            let label = recipient.label(
+                &head,
+                id,
+                "synthetic",
+                condition.map_or(LabelSelector::Claim, LabelSelector::Condition),
+            )?;
             let labels = recipient.snapshot("labelled", [head.id()?].into())?;
             let record = recipient.read(&labels, label, "read")?;
             assert_eq!(record.fields["value"], json!(side));
@@ -733,7 +746,15 @@ fn exclusive_calibrations_keep_conditional_verdicts_scoped_after_exchange() -> R
                 };
                 let extraction = recipient.training_manifest(&request)?;
                 assert_eq!(
-                    extraction.withheld[&label],
+                    extraction
+                        .rows
+                        .iter()
+                        .find(|row| row.label == label)
+                        .unwrap()
+                        .rejection
+                        .as_ref()
+                        .unwrap()
+                        .detail,
                     "label has no single unconditional binary value"
                 );
             }
@@ -756,7 +777,9 @@ fn a_separate_warrant_can_settle_an_open_branch_or_supply_a_counterargument() ->
     let decisive = fixture::notice(&archive, case.calibration, 10, 1)?;
     let open = fixture::notice(&archive, case.calibration, 40, 2)?;
     let claim = archive.read_head(case.published, q.target, "read")?;
-    let independent_source = archive.blob(b"separate optical measurement", Id::blob(PUBLIC))?;
+    let independent_source = archive
+        .blob(b"separate optical measurement", Id::blob(PUBLIC))?
+        .id;
     let observation = archive.snapshot("optical observation", [case.published].into())?;
     let source_head = archive.deposit_manifest(&observation)?;
     let mixed = evaluation::assess(&archive, &observation, &q)?;
@@ -801,7 +824,7 @@ fn a_separate_warrant_can_settle_an_open_branch_or_supply_a_counterargument() ->
             vec![forwarded, second],
         ] {
             let query = Query {
-                arguments,
+                arguments: arguments.try_into()?,
                 ..q.clone()
             };
             let receipt = evaluation::assess(&archive, &snapshot, &query)?;
@@ -821,7 +844,12 @@ fn a_separate_warrant_can_settle_an_open_branch_or_supply_a_counterargument() ->
             let id = evaluation::deposit_receipt(&archive, &snapshot, &query, &receipt)?;
             let assessed = archive.snapshot("witnesses", [snapshot.id()?].into())?;
             for (condition, standing) in [(decisive, expected), (open, side)] {
-                let label = archive.label(&assessed, id, "synthetic", None, Some(condition))?;
+                let label = archive.label(
+                    &assessed,
+                    id,
+                    "synthetic",
+                    LabelSelector::Condition(condition),
+                )?;
                 let labels = archive.snapshot("conditional claim", [assessed.id()?].into())?;
                 assert_eq!(
                     archive.read(&labels, label, "read")?.fields["value"],
@@ -892,7 +920,7 @@ fn a_saved_one_sided_verdict_with_an_open_alternative_requires_reassessment() ->
     assert_eq!(replay.replayed.result, Some(Standing::Unresolved));
     assert!(
         archive
-            .label(&published, previous, "synthetic", None, None)
+            .label(&published, previous, "synthetic", LabelSelector::Claim)
             .unwrap_err()
             .to_string()
             .contains("reassess")
@@ -901,7 +929,7 @@ fn a_saved_one_sided_verdict_with_an_open_alternative_requires_reassessment() ->
         &archive,
         &published,
         &Query {
-            arguments: vec![delegated],
+            arguments: delegated.into(),
             ..query.clone()
         },
     )?;
@@ -937,7 +965,7 @@ fn argument_case(
         &a.snapshot("case", BTreeSet::new())?,
         &Query {
             target: c,
-            arguments: vec![arg],
+            arguments: arg.into(),
             policy,
             budget: 1000,
             byte_limit: 64 * 1024 * 1024,
@@ -1012,8 +1040,8 @@ fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()>
         )?;
         assert_eq!(r.result, Some(expected));
         if turning && functional == "peak-to-peak" {
-            assert_eq!(r.branches[1]["witness"]["target_um"], 260);
-            assert_eq!(r.branches[1]["witness"]["source_um"], 180);
+            assert_eq!(json!(r.branches[1])["witness"]["target_um"], 260);
+            assert_eq!(json!(r.branches[1])["witness"]["source_um"], 180);
         }
     }
     Ok(())
@@ -1075,8 +1103,8 @@ fn restricted_proof_does_not_promote_the_theorem() -> Result<()> {
         assert_eq!(coverage.result, Some(expected));
         if expected == Standing::Refuted {
             assert_eq!(
-                coverage.branches,
-                vec![json!({"counterexample":[3],"conclusion":current_claim})]
+                json!(coverage.branches),
+                json!([{"counterexample":[3],"conclusion":current_claim}])
             );
         } else {
             assert!(coverage.branches.is_empty());
@@ -1167,7 +1195,7 @@ fn finite_set_proofs_bind_the_displayed_claim_and_the_kernel_conclusion() -> Res
         assert!(receipt.horizon_complete);
         assert_eq!(receipt.result, Some(expected));
         if expected == Standing::Supported {
-            assert_eq!(receipt.branches[0]["conclusion"], zero);
+            assert_eq!(json!(receipt.branches[0])["conclusion"], zero);
         } else {
             assert!(receipt.branches.is_empty());
         }
@@ -1215,10 +1243,8 @@ fn anonymous_forms_remain_observations_without_an_exact_unit_count() -> Result<(
         )?;
         assert_eq!(receipt.result, Some(Standing::Unresolved));
         assert_eq!(
-            receipt.branches,
-            [
-                json!({"response_records":2,"identified_units":known,"unidentified_responses":missing})
-            ]
+            json!(receipt.branches),
+            json!([{"response_records":2,"identified_units":known,"unidentified_responses":missing}])
         );
         let check = receipt
             .checks
@@ -1370,7 +1396,10 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
         assert!(receipt.horizon_complete && receipt.frontier.is_empty());
         assert_eq!(receipt.result, Some(expected));
         if arg == mixed {
-            assert_eq!(receipt.branches[0]["shared_manuscript"], json!(original));
+            assert_eq!(
+                json!(receipt.branches[0])["shared_manuscript"],
+                json!(original)
+            );
             assert!(
                 receipt
                     .checks
@@ -1449,7 +1478,7 @@ fn manuscript_and_survey_evidence_observes_shared_origins() -> Result<()> {
             json!({}),
         )?;
         assert_eq!(r.result, Some(want));
-        assert_eq!(r.branches[0]["unique_reported_units"], 2);
+        assert_eq!(json!(r.branches[0])["unique_reported_units"], 2);
     }
     Ok(())
 }
@@ -1512,7 +1541,7 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
         json!({"rule":"attribution","method":"signed-tests"}),
         links,
     )?;
-    let secret = a.blob(b"confidential testimony", Id::blob(READ_ONLY))?;
+    let secret = a.blob(b"confidential testimony", Id::blob(READ_ONLY))?.id;
     let d = Document::new(
         Kind::Derivation,
         "testimony",
@@ -1524,7 +1553,7 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
     let s = a.snapshot("custodian", BTreeSet::new())?;
     let mut q = Query {
         target: claim,
-        arguments: vec![partial],
+        arguments: partial.into(),
         policy,
         budget: 1000,
         byte_limit: 1000000,
@@ -1536,7 +1565,7 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
         evaluation::assess(&a, &s, &q)?.result,
         Some(Standing::Unresolved)
     );
-    q.arguments.push(complete);
+    q.arguments.push(complete)?;
     assert_eq!(
         evaluation::assess(&a, &s, &q)?.result,
         Some(Standing::Supported)
@@ -1632,6 +1661,21 @@ fn suite_charges_each_previous_receipt_to_its_step_and_read_budgets() -> Result<
             );
         }
     }
+    query.required_notices.push(prior);
+    std::fs::write(
+        dir.path().join("cases.json"),
+        serde_json::to_vec(&json!({
+            "sample": {"family":"metrology", "packet":"packet.json", "query":query}
+        }))?,
+    )?;
+    for (limit, admitted) in [(steps, false), (steps + 1, true)] {
+        let output = Command::new(env!("CARGO_BIN_EXE_nao"))
+            .arg("suite")
+            .arg(dir.path())
+            .args(["--max-total-steps", &limit.to_string()])
+            .output()?;
+        assert_eq!(output.status.success(), admitted);
+    }
     Ok(())
 }
 
@@ -1649,6 +1693,49 @@ fn library_grades_current_receipts_with_the_adjudicated_key() -> Result<()> {
     let mut reports = run(&suite, &cases)?;
     let good = grade(&cases, &key, &reports)?;
     assert_eq!((good.total, good.correct), (1, 1));
+    let original = reports[case].query.clone();
+    for field in [
+        "budget",
+        "byte_limit",
+        "previous_receipts",
+        "required_notices",
+        "current_at",
+    ] {
+        let query = &mut reports.get_mut(case).unwrap().query;
+        match field {
+            "budget" => query.budget += 1,
+            "byte_limit" => query.byte_limit -= 1,
+            "previous_receipts" => query.previous_receipts.push(Id::blob(b"previous")),
+            "required_notices" => query.required_notices.push(Id::blob(b"notice")),
+            _ => query.current_at = Some(42),
+        }
+        let mismatched = grade(&cases, &key, &reports)?;
+        assert_eq!(mismatched.correct, 0, "{field}");
+        assert!(
+            mismatched.evidence_failures[case].contains("query"),
+            "{field}"
+        );
+        reports.get_mut(case).unwrap().query = original.clone();
+    }
+    let mut stale = serde_json::to_value(&reports)?;
+    stale[case].as_object_mut().unwrap().remove("query");
+    stale[case]["target"] = json!(original.target);
+    stale[case]["policy"] = json!(original.policy);
+    assert!(serde_json::from_value::<naome_protocol::conformance::Submissions>(stale).is_err());
+    let saved_range = reports[case].receipt.argument_evidence[0].checks.clone();
+    let end = reports[case].receipt.checks.len();
+    reports.get_mut(case).unwrap().receipt.argument_evidence[0].checks = end..end + 1;
+    assert!(grade(&cases, &key, &reports)?.evidence_failures[case].contains("check ranges"));
+    reports.get_mut(case).unwrap().receipt.argument_evidence[0].checks = saved_range;
+    for (complete, unresolved) in [(false, BTreeSet::new()), (true, [original.target].into())] {
+        reports.get_mut(case).unwrap().receipt.notice_search = Some(evaluation::NoticeSearch {
+            complete,
+            unresolved_records: unresolved,
+            classified_records: None,
+        });
+        assert_eq!(grade(&cases, &key, &reports)?.correct, 0);
+    }
+    reports.get_mut(case).unwrap().receipt.notice_search = None;
     reports.get_mut(case).unwrap().head = Id::blob(b"another snapshot");
     let bad = grade(&cases, &key, &reports)?;
     assert_eq!(bad.correct, 0);
@@ -1676,13 +1763,16 @@ fn suite_library_exposes_the_receipt_and_its_query_context() -> Result<()> {
             query: query.clone(),
         },
     )]
-    .into();
+    .try_into()?;
+    let mut excessive = query.clone();
+    excessive.budget = 100_001;
+    assert!(evaluation::assess(&archive, &head, &excessive).is_err());
+    excessive = query.clone();
+    excessive.byte_limit = evaluation::default_byte_limit() + 1;
+    assert!(evaluation::assess(&archive, &head, &excessive).is_err());
     let results = run(dir.path(), &cases)?;
     let sample = &results["sample"];
-    assert_eq!(
-        (sample.head, sample.target, sample.policy),
-        (seed.s0, query.target, query.policy)
-    );
+    assert_eq!((sample.head, &sample.query), (seed.s0, query));
     assert_eq!(sample.receipt.result, Some(Standing::Supported));
     assert_eq!(
         sample.receipt.argument_evidence[0].argument,
@@ -1709,6 +1799,44 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
         .output()?;
     assert!(grade.status.success());
     let score: Value = serde_json::from_slice(&grade.stdout)?;
+    use naome_protocol::conformance::{Cases, Submissions, SuiteKey};
+    fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<()> {
+        serde_json::from_slice::<T>(bytes).map(drop)
+    }
+    for (path, decode) in [
+        (cases.join("cases.json"), decode::<Cases> as fn(&[u8]) -> _),
+        (cases.join("evidence.json"), decode::<SuiteKey>),
+        (submission.clone(), decode::<Submissions>),
+    ] {
+        let bytes = std::fs::read(&path)?;
+        decode(&bytes)?;
+        let entries: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)?;
+        let (name, value) = entries.iter().next().unwrap();
+        let duplicate = format!(
+            "{{{}:{},{}",
+            serde_json::to_string(name)?,
+            value,
+            std::str::from_utf8(&bytes)?
+                .trim_start()
+                .strip_prefix('{')
+                .unwrap()
+        );
+        assert!(
+            decode(duplicate.as_bytes())
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate key")
+        );
+        std::fs::write(&path, duplicate)?;
+        let result = Command::new(nao)
+            .arg("grade")
+            .arg(&cases)
+            .arg(&submission)
+            .output()?;
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("duplicate key"));
+        std::fs::write(path, bytes)?;
+    }
     let suite_id = score["suite_id"].as_str().unwrap();
     let pinned_grade = || {
         Command::new(nao)
@@ -1735,6 +1863,48 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
         );
         assert!(String::from_utf8_lossy(&refused.stderr).contains("--expected-suite"));
         std::fs::write(&file, original)?;
+
+        #[cfg(any(unix, windows))]
+        {
+            // Even a link to identical, valid bytes inside the suite is not a regular entry.
+            let backing = cases.join("regular-input.json");
+            std::fs::rename(&file, &backing)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("regular-input.json", &file)?;
+            #[cfg(windows)]
+            if let Err(error) = std::os::windows::fs::symlink_file("regular-input.json", &file) {
+                use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+                if error.raw_os_error() != Some(ERROR_PRIVILEGE_NOT_HELD as i32) {
+                    return Err(error.into());
+                }
+                // Windows may require a privilege to create symlinks. Exercise the
+                // regular-file requirement with a directory on those installations.
+                std::fs::create_dir(&file)?;
+            }
+            let check = |output: std::process::Output| {
+                assert!(
+                    !output.status.success() && output.stdout.is_empty(),
+                    "{name}"
+                );
+                let error = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    error.contains(&format!("opening suite file {name}"))
+                        || error.contains("expected a regular suite file")
+                        || error.contains("unexpected reparse point"),
+                    "{error}"
+                );
+            };
+            check(pinned_grade()?);
+            if name != "evidence.json" {
+                check(Command::new(nao).arg("suite").arg(&cases).output()?);
+            }
+            if file.is_dir() {
+                std::fs::remove_dir(&file)?;
+            } else {
+                std::fs::remove_file(&file)?;
+            }
+            std::fs::rename(backing, file)?;
+        }
     }
     let files: BTreeSet<_> = all_cases
         .as_object()
@@ -1933,7 +2103,7 @@ fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result
         json!({"predicate":"dated-entry"}),
         vec![],
     )?;
-    let source = archive.blob(b"Dated entry", Id::blob(PUBLIC))?;
+    let source = archive.blob(b"Dated entry", Id::blob(PUBLIC))?.id;
     let signed_test = |name, mut inputs: Vec<_>| -> Result<_> {
         inputs.push(link("claim", claim));
         let id = put(
@@ -1980,7 +2150,7 @@ fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result
             query,
         },
     )]
-    .into();
+    .try_into()?;
     let key: SuiteKey = serde_json::from_value(json!({
         (name): {
             "verdict":"unresolved","head":head.id()?,
@@ -2000,12 +2170,11 @@ fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result
         name.into(),
         CaseReceipt {
             head: head.id()?,
-            target: claim,
-            policy,
+            query: cases[name].query.clone(),
             receipt,
         },
     )]
-    .into();
+    .try_into()?;
     let correct = grade(&cases, &key, &submissions)?;
     assert_eq!(
         (correct.total, correct.correct),
@@ -2089,6 +2258,22 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         .output()?;
     assert!(!rejected.status.success() && rejected.stdout.is_empty());
     let receipts: Value = serde_json::from_slice(&run.stdout)?;
+    let reading = "manuscript-s0/reading";
+    let reversed = "manuscript-s0/reversed-reviews";
+    let mut swapped = receipts.clone();
+    swapped[reading] = receipts[reversed].clone();
+    swapped[reversed] = receipts[reading].clone();
+    std::fs::write(&submission, serde_json::to_vec(&swapped)?)?;
+    let rejected = grade(&cases)?;
+    assert!(!rejected.status.success());
+    let score: Value = serde_json::from_slice(&rejected.stdout)?;
+    assert_eq!(score["correct"], 35);
+    for case in [reading, reversed] {
+        assert_eq!(
+            score["evidence_failures"][case],
+            "examined arguments differ from the query"
+        );
+    }
     // Keep every verdict and scientific check, changing only the handoff of open work.
     let open = "restricted/above";
     let settled = "source/above";
@@ -2143,17 +2328,21 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     }
     std::fs::write(&submission, serde_json::to_vec(&translated)?)?;
     assert!(grade(&cases)?.status.success());
-    let mut duplicate = translated.clone();
-    let task = &duplicate[open]["receipt"]["open_tasks"][0];
-    let mut conflicting = task.clone();
-    conflicting["message"] = json!("a second description");
-    let report = &mut duplicate[open]["receipt"];
-    report["open_tasks"]
-        .as_array_mut()
-        .unwrap()
-        .push(conflicting);
-    std::fs::write(&submission, serde_json::to_vec(&duplicate)?)?;
-    assert!(!grade(&cases)?.status.success());
+    for message in [None, Some("a second description")] {
+        let mut duplicate = translated.clone();
+        let tasks = duplicate[open]["receipt"]["open_tasks"]
+            .as_array_mut()
+            .unwrap();
+        let mut repeated = tasks[0].clone();
+        if let Some(message) = message {
+            repeated["message"] = json!(message);
+        }
+        tasks.push(repeated);
+        std::fs::write(&submission, serde_json::to_vec(&duplicate)?)?;
+        let rejected = grade(&cases)?;
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("duplicate open task key"));
+    }
     translated[open]["receipt"]["open_tasks"][0]["key"]["code"] = json!("unrelated-task");
     std::fs::write(&submission, serde_json::to_vec(&translated)?)?;
     assert!(!grade(&cases)?.status.success());
@@ -2461,7 +2650,7 @@ fn delegation_rejects_missing_or_inconsistent_native_evidence() -> Result<()> {
             &archive,
             &head,
             &Query {
-                arguments: vec![argument],
+                arguments: argument.into(),
                 ..query.clone()
             },
         )?;
@@ -2485,7 +2674,7 @@ fn delegation_rejects_missing_or_inconsistent_native_evidence() -> Result<()> {
             let (intermediate, _) = archive.assess_and_deposit(
                 head.id()?,
                 &Query {
-                    arguments: vec![argument],
+                    arguments: argument.into(),
                     ..query.clone()
                 },
             )?;
@@ -2510,7 +2699,7 @@ fn delegation_rejects_missing_or_inconsistent_native_evidence() -> Result<()> {
                     &archive,
                     &head,
                     &Query {
-                        arguments: vec![argument],
+                        arguments: argument.into(),
                         ..query.clone()
                     },
                 )?;
@@ -2638,7 +2827,7 @@ fn signed_native_scientific_receipts_recheck_the_original_inputs() -> Result<()>
             &peer,
             &latest,
             &Query {
-                arguments: vec![forwarded],
+                arguments: forwarded.into(),
                 ..q
             },
         )?;
@@ -2692,7 +2881,7 @@ fn withdrawals_leave_historic_proofs_and_unaffected_arguments_available() -> Res
     let mut query = Query {
         target: c,
         policy,
-        arguments: vec![arguments[0]],
+        arguments: arguments[0].into(),
         budget: 1000,
         byte_limit: 1000000,
         previous_receipts: vec![],
@@ -2741,10 +2930,45 @@ fn withdrawals_leave_historic_proofs_and_unaffected_arguments_available() -> Res
     assert_eq!(complete.result, Some(Standing::Unresolved));
     assert!(complete.applicable_notices.contains(&n));
 
-    query.arguments = arguments;
+    query.arguments = arguments.try_into()?;
     assert_eq!(
         evaluation::assess(&a, &current, &query)?.result,
         Some(Standing::Supported)
+    );
+    Ok(())
+}
+
+#[test]
+fn coverage_attestations_bind_the_canonical_public_key_spelling() -> Result<()> {
+    use ed25519_dalek::Signer;
+    let signer = fixture::fixture_key(24);
+    let key = hex::encode(signer.verifying_key().to_bytes());
+    let uppercase = key.to_uppercase();
+    assert_ne!(key, uppercase);
+    let trusted = [uppercase.parse()?].into();
+    let target = Id::record(b"mathematical proof");
+    let scope = "notice-coverage";
+    let role = "notice-search-exclusion";
+    let context = "research-policy";
+    let mut statement = profile::attest(target, scope, role, context, &signer)?;
+    profile::verify_attestation(&statement, target, scope, role, context, &trusted)?;
+    statement.subject = uppercase;
+    let message = serde_json::to_vec(&json!([
+        "REP-attestation",
+        target,
+        statement.subject,
+        scope,
+        role,
+        "Ed25519",
+        context
+    ]))?;
+    let signature = signer.sign(&message);
+    signer.verifying_key().verify_strict(&message, &signature)?;
+    statement
+        .fields
+        .insert("signature".into(), json!(hex::encode(signature.to_bytes())));
+    assert!(
+        profile::verify_attestation(&statement, target, scope, role, context, &trusted).is_err()
     );
     Ok(())
 }
@@ -2831,9 +3055,9 @@ fn partial_notice_coverage_works_for_formal_and_documentary_evidence() -> Result
 
     let head = author.snapshot("classified evidence", [before.id()?].into())?;
     let full = serde_json::to_value(author.export(&head, "read")?)?;
-    let query = |target, argument| Query {
+    let query = |target, argument: Id| Query {
         target,
-        arguments: vec![argument],
+        arguments: argument.into(),
         policy,
         budget: 1000,
         byte_limit: 1_000_000,
@@ -2862,7 +3086,7 @@ fn partial_notice_coverage_works_for_formal_and_documentary_evidence() -> Result
         let received = receiver.import_trusted_bundle(&serde_json::from_value(bundle.clone())?)?;
         assert_eq!(received, head.id()?);
         let pinned = receiver.head(received)?;
-        receiver.verify_notice_search_exclusion(&pinned, missing, sig, &[key.clone()].into())?;
+        receiver.verify_notice_search_exclusion(&pinned, missing, sig, &[key.parse()?].into())?;
 
         let other = evaluation::assess(&receiver, &pinned, complete)?;
         assert_eq!(other.result, Some(standing));

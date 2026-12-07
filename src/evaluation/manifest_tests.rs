@@ -9,6 +9,76 @@ use anyhow::Result;
 use serde_json::json;
 
 #[test]
+fn nested_delegation_checks_each_calibration_condition_against_its_source() -> Result<()> {
+    use super::{EvaluationContext, ReadInventory, ReceiptBranch};
+    use crate::store::InventoryReader;
+
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let query = &case.queries[2];
+    let pro = fixture::notice(&archive, case.calibration, 10, 1)?;
+    let con = fixture::notice(&archive, case.calibration, 80, 2)?;
+    let measured = archive.snapshot("competing calibrations", [case.published].into())?;
+    let (source, _) = archive.assess_and_deposit(measured.id()?, query)?;
+    let delegate = |source| -> Result<super::Query> {
+        fixture::sign(&archive, source, "transition-1", "assessor", 4)?;
+        let relay = fixture::put(
+            &archive,
+            Kind::Argument,
+            "bar-7",
+            "transition-1",
+            json!({"method":"delegated"}),
+            vec![link("claim", query.target), link("receipt", source)],
+        )?;
+        Ok(super::Query {
+            arguments: relay.into(),
+            ..query.clone()
+        })
+    };
+    let first = delegate(source)?;
+    let issued = archive.snapshot("signed measurement", [measured.id()?].into())?;
+    let (intermediate, mut report) = archive.assess_and_deposit(issued.id()?, &first)?;
+    let second = delegate(intermediate)?;
+    let latest = archive.snapshot("signed delegation", [issued.id()?].into())?;
+    let (id, forwarded) = archive.assess_and_deposit(latest.id()?, &second)?;
+    assert!(archive.replay_local_assessment(id)?.matches);
+    assert_eq!(forwarded.result, Some(Standing::Contested));
+    assert_eq!(forwarded.claim_standing(Some(pro))?, Standing::Supported);
+    assert_eq!(forwarded.claim_standing(Some(con))?, Standing::Refuted);
+
+    let inventory = ReadInventory::load(&archive, &issued, true)?;
+    let context = EvaluationContext {
+        store: &archive,
+        horizon: &InventoryReader::materialized(&archive, &issued),
+        inventory: &inventory,
+        policy: archive.read(&issued, query.policy, "read")?,
+        policy_id: query.policy,
+        calibration_identities: Default::default(),
+        input_corrections: vec![],
+        argument_budget: query.budget,
+    };
+    let claim = archive.read(&issued, query.target, "read")?;
+    context.check_forwarded_bindings(query.target, &claim, &report)?;
+    // Transposing the two case labels preserves the aggregate judgement.
+    for branch in &mut report.branches {
+        if let ReceiptBranch::Delegated { condition, .. } = branch {
+            *condition = if *condition == pro { con } else { pro };
+        }
+    }
+    assert_eq!(report.claim_standing(None)?, Standing::Contested);
+    let error = context
+        .check_forwarded_bindings(query.target, &claim, &report)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("recorded delegated cases differ"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[test]
 fn freshness_requires_canonical_manifest_bytes() -> Result<()> {
     for canonical in [false, true] {
         let archive = Archive::memory()?;
@@ -19,7 +89,7 @@ fn freshness_requires_canonical_manifest_bytes() -> Result<()> {
         } else {
             serde_json::to_vec_pretty(west.manifest())?
         };
-        let id = archive.blob(&bytes, Id::blob(PUBLIC))?;
+        let id = archive.blob(&bytes, Id::blob(PUBLIC))?.id;
         let witness = fixture::put(
             &archive,
             Kind::Occurrence,
@@ -76,8 +146,8 @@ fn reassessment_distinguishes_missing_freshness_by_authority() -> Result<()> {
     let (both_missing, receipt) = archive.assess_and_deposit(empty, &query)?;
     let missing: std::collections::BTreeSet<_> = receipt
         .open_tasks
-        .iter()
-        .filter_map(|task| task.key.authority.as_deref())
+        .keys()
+        .filter_map(|task| task.authority.as_deref())
         .collect();
     assert_eq!(missing, ["West", "East"].into());
     attest_inventory("East", 99)?;
@@ -88,9 +158,9 @@ fn reassessment_distinguishes_missing_freshness_by_authority() -> Result<()> {
     assert_eq!(
         initial
             .cleared_open_tasks
-            .first()
+            .keys()
+            .next()
             .unwrap()
-            .key
             .authority
             .as_deref(),
         Some("East")
@@ -105,7 +175,7 @@ fn reassessment_distinguishes_missing_freshness_by_authority() -> Result<()> {
         (&update.new_open_tasks, "East"),
     ] {
         assert_eq!(tasks.len(), 1);
-        let key = serde_json::to_value(&tasks.first().unwrap().key)?;
+        let key = serde_json::to_value(tasks.keys().next().unwrap())?;
         assert_eq!(key["authority"], issuer);
     }
     assert!(archive.replay_local_assessment(previous)?.matches);
@@ -166,11 +236,53 @@ fn descending_grid_trace_replays_with_its_recorded_evaluator() -> Result<()> {
     let transcript = assess(&archive, &head, &query)?;
     assert_eq!(transcript.result, Some(Standing::Refuted));
     assert_eq!(
-        transcript.branches[0]["reference_cases"][0]["target_mm"],
+        json!(transcript.branches[0])["reference_cases"][0]["target_mm"],
         expected_mm
     );
-    assert_eq!(transcript.branches[1]["witness"]["target_um"], -125);
+    assert_eq!(json!(transcript.branches[1])["witness"]["target_um"], -125);
     let id = super::deposit_receipt(&archive, &head, &query, &transcript)?;
     assert!(archive.replay_local_assessment(id)?.matches);
+    Ok(())
+}
+
+#[test]
+fn impact_at_a_head_reads_only_the_needed_inventory_pages() -> Result<()> {
+    let archive = Archive::memory()?;
+    archive.db.set_prepared_statement_cache_capacity(128);
+    let public = Id::blob(PUBLIC);
+    for value in 0..2048_u32 {
+        archive.blob(&value.to_le_bytes(), public)?;
+    }
+    let claim = fixture::put(&archive, Kind::Claim, "sample", "review", json!({}), vec![])?;
+    let notice = fixture::put(
+        &archive,
+        Kind::Notice,
+        "sample",
+        "review",
+        json!({"action":"withdraw"}),
+        vec![link("target", claim)],
+    )?;
+    let head = archive
+        .snapshot("impact review", Default::default())?
+        .id()?;
+    // Count calls to the archive's page backing store, including repeated reads.
+    let page_reads = || -> Result<i32> {
+        Ok(archive
+            .db
+            .prepare_cached("SELECT data FROM custody_pages WHERE id=?")?
+            .reset_status(rusqlite::StatementStatus::Run))
+    };
+    page_reads()?;
+    let materialized = archive.impact_with_policy(&archive.head(head)?, notice, 1, None)?;
+    let full_reads = page_reads()?;
+    let paged = archive.impact_head(head, notice, 1, None)?;
+    let bounded_reads = page_reads()?;
+    eprintln!("Impact inventory page reads: {bounded_reads} paged, {full_reads} materialized");
+    assert_eq!(materialized, paged);
+    assert!(paged.unscanned.is_some());
+    assert!(
+        bounded_reads > 0 && bounded_reads < full_reads,
+        "bounded {bounded_reads}, materialized {full_reads}"
+    );
     Ok(())
 }

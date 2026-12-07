@@ -1,17 +1,42 @@
 use crate::{
     profile::{Document, Kind, PUBLIC, allows, link},
-    store::{Archive, ObjectAvailability, Snapshot},
+    store::{AccessUse, Archive, InventoryReader, ObjectAvailability, Snapshot},
     wire::{Id, MAX_BYTES},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Transaction, TransactionBehavior};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
 const ORDERED_CHUNKS_SCOPE: &str = "ordered-chunks";
 pub(crate) const CAPTURED_EVIDENCE_SCOPE: &str = "captured-evidence";
+
+/// Result recorded by the native exact-byte check. Only `Verified` establishes a match.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PayloadCheckOutcome {
+    Verified,
+    BudgetExhausted,
+    IntegrityMismatch,
+    InvalidDescriptor,
+    InputUnavailable,
+}
+
+impl std::fmt::Display for PayloadCheckOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Verified => "payload verified",
+            Self::BudgetExhausted => "payload budget exhausted",
+            Self::IntegrityMismatch => "payload digest or length disagrees",
+            Self::InvalidDescriptor => "invalid ordered-chunk descriptor",
+            Self::InputUnavailable => "payload input unavailable",
+        })
+    }
+}
+
+impl std::error::Error for PayloadCheckOutcome {}
 
 pub struct CaptureContext<'a> {
     pub target: Id,
@@ -138,7 +163,7 @@ impl Archive {
                 "chunk manifest limit; use larger chunks"
             );
             let chunk = &buf[..count];
-            let (id, availability) = self.store_blob(chunk, access)?;
+            let crate::store::BlobDeposit { id, availability } = self.blob(chunk, access)?;
             ensure!(
                 availability == ObjectAvailability::Available,
                 "payload contains a locally withdrawn chunk {id}"
@@ -172,8 +197,17 @@ impl Archive {
         budget: u64,
         output: impl Write,
     ) -> Result<u64> {
-        self.read(s, id, purpose)?
-            .materialize(budget, output, |chunk| self.resolve(s, chunk, purpose))
+        let resolve = |input| {
+            self.resolve(s, input, purpose)
+                .context(PayloadCheckOutcome::InputUnavailable)
+        };
+        let inventory = InventoryReader::materialized(self, s);
+        self.read_with(id, resolve)?
+            .materialize(budget, output, |chunk, remaining| {
+                Ok(inventory
+                    .resolve_chunk(chunk, remaining, AccessUse::Purpose(purpose))?
+                    .0)
+            })
     }
 
     #[cfg(feature = "cli")]
@@ -190,13 +224,42 @@ impl Archive {
             Ok((inventory, descriptor))
         })?;
         // Output I/O can take arbitrarily long. Release each read view before writing.
-        descriptor.materialize(budget, output, |chunk| {
-            self.with_read_view(|| Ok(inventory.resolve(chunk)?.0))
+        descriptor.materialize(budget, output, |chunk, remaining| {
+            Ok(inventory
+                .resolve_chunk(chunk, remaining, AccessUse::Purpose("read"))?
+                .0)
         })
     }
 }
 
 impl Document {
+    /// A reported observation has a result. Confirmed non-execution has none.
+    pub(crate) fn payload_check_result(&self, execution: &str) -> Result<Option<bool>> {
+        if execution == "not-executed" {
+            ensure!(
+                !self.fields.contains_key("payload_outcome")
+                    && self
+                        .fields
+                        .get("passed")
+                        .is_none_or(|value| value.as_bool() == Some(false)),
+                "non-execution cannot report a payload outcome or a successful check"
+            );
+            return Ok(None);
+        }
+        ensure!(execution == "observed", "invalid payload execution state");
+        let passed = self
+            .field::<bool>("passed")
+            .context("observed payload check requires a boolean passed result")?;
+        if self.fields.contains_key("payload_outcome") {
+            let outcome: PayloadCheckOutcome = self.field("payload_outcome")?;
+            ensure!(
+                passed == (outcome == PayloadCheckOutcome::Verified),
+                "payload outcome disagrees with passed"
+            );
+        }
+        Ok(Some(passed))
+    }
+
     pub(crate) fn is_chunk_descriptor(&self) -> bool {
         self.kind == Kind::Descriptor && self.scope == ORDERED_CHUNKS_SCOPE
     }
@@ -205,35 +268,48 @@ impl Document {
         &self,
         budget: u64,
         mut output: impl Write,
-        mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
+        mut resolve: impl FnMut(Id, u64) -> Result<Vec<u8>>,
     ) -> Result<u64> {
+        use PayloadCheckOutcome::{BudgetExhausted, IntegrityMismatch, InvalidDescriptor};
         ensure!(
             self.is_chunk_descriptor()
-                && self.field::<String>("algorithm")? == "SHA-256"
-                && self.field::<String>("media")? == self.subject,
-            "unknown descriptor"
+                && self.fields.get("algorithm").and_then(|v| v.as_str()) == Some("SHA-256")
+                && self.fields.get("media").and_then(|v| v.as_str()) == Some(self.subject.as_str()),
+            InvalidDescriptor
         );
-        let length: u64 = self.field("length")?;
-        ensure!(length <= budget, "payload budget exhausted");
+        let length: u64 = self.field("length").context(InvalidDescriptor)?;
+        let expected = self
+            .fields
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .context(InvalidDescriptor)?;
+        ensure!(
+            expected.len() == 64
+                && expected
+                    .bytes()
+                    .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
+            InvalidDescriptor
+        );
+        ensure!(length <= budget, BudgetExhausted);
         let mut digest = Sha256::new();
         let mut offset = 0u64;
         for e in &self.inputs {
             ensure!(
                 e.role == "chunk" && e.qualifier == offset.to_string() && !e.target.is_record(),
-                "invalid position or chunk reference"
+                InvalidDescriptor
             );
-            let b = resolve(e.target)?;
-            ensure!(!b.is_empty(), "empty chunk");
+            let b = resolve(e.target, length - offset)?;
+            ensure!(!b.is_empty(), InvalidDescriptor);
             offset = offset
                 .checked_add(b.len() as u64)
-                .context("payload length overflow")?;
-            ensure!(offset <= length, "payload larger than declared length");
+                .context(IntegrityMismatch)?;
+            ensure!(offset <= length, IntegrityMismatch);
             digest.update(&b);
             output.write_all(&b)?;
         }
         ensure!(
-            offset == length && hex::encode(digest.finalize()) == self.field::<String>("sha256")?,
-            "payload digest or length disagrees"
+            offset == length && hex::encode(digest.finalize()) == expected,
+            IntegrityMismatch
         );
         Ok(offset)
     }

@@ -25,13 +25,44 @@ fn cli(path: &Path, args: &[&str]) -> Result<Output> {
 }
 
 #[test]
+fn resource_maps_require_one_amount_per_named_unit() -> Result<()> {
+    use naome_protocol::investigation::Selection;
+    let id = Id::blob(b"input");
+    let request = json!({"attempt":"one","actor":"lab","subject":"sample","operation":"observe",
+        "decision":id,"authority":id,"signature":id,"costs":{"samples":1}});
+    let selection = json!({"question":id,"proposals":[],"ceilings":{"samples":1},
+        "objective":"observation","loss_unit":"points"});
+    for (value, reserve) in [(request, true), (selection, false)] {
+        let bytes = serde_json::to_string(&value)?;
+        let parse = |raw: &str| {
+            if reserve {
+                serde_json::from_str::<Request>(raw).map(drop)
+            } else {
+                serde_json::from_str::<Selection>(raw).map(drop)
+            }
+        };
+        parse(&bytes)?;
+        let ambiguous = bytes.replace(r#""samples":1"#, r#""samples":2,"samples":1"#);
+        assert!(
+            parse(&ambiguous)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate key")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn ambiguous_execution_survives_restart_and_shared_reservations() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("state");
     let mut a = Archive::open(&path)?;
     a.resource("samples", 3)?;
     let key = fixture::fixture_key(17);
-    let trusted = BTreeSet::from([hex::encode(key.verifying_key().to_bytes())]);
+    let trusted = BTreeSet::from([naome_protocol::profile::PublicKey::from(
+        key.verifying_key(),
+    )]);
     let auth = put(
         &a,
         Kind::Authority,
@@ -179,7 +210,7 @@ fn capture_rolls_back_when_a_chunk_has_been_withdrawn() -> Result<()> {
     let db = dir.path().join("archive.sqlite");
     let mut archive = Archive::open(&db)?;
     let public = Id::blob(PUBLIC);
-    let retired = archive.blob(b"ret", public)?;
+    let retired = archive.blob(b"ret", public)?.id;
     let original =
         archive.selected_snapshot("original chunk", BTreeSet::new(), [retired].into())?;
     let bundle = archive.export(&original, "read")?;
@@ -212,7 +243,10 @@ fn retry_returns_a_not_executed_readback_after_reopening() -> Result<()> {
     let follow_up = payload_check_request(&a, descriptor, "follow-up")?;
     assert_eq!(request.authority, follow_up.authority);
     let key = fixture::fixture_key(8);
-    let keys = [hex::encode(key.verifying_key().to_bytes())].into();
+    let keys = [naome_protocol::profile::PublicKey::from(
+        key.verifying_key(),
+    )]
+    .into();
     a.resource("bytes", 16)?;
 
     let before = a.snapshot("fixture", BTreeSet::new())?;
@@ -280,7 +314,10 @@ fn capture_compute_close_and_retry_without_redispatch() -> Result<()> {
     let descriptor = a.capture(&bytes[..], "text/plain", 3, public)?;
     let req = payload_check_request(&a, descriptor, "capture-1")?;
     let key = fixture::fixture_key(8);
-    let keys = [hex::encode(key.verifying_key().to_bytes())].into();
+    let keys = [naome_protocol::profile::PublicKey::from(
+        key.verifying_key(),
+    )]
+    .into();
     a.resource("bytes", 8)?;
     let s = a.snapshot("fixture", BTreeSet::new())?;
     let mut output = vec![];
@@ -314,6 +351,11 @@ fn capture_compute_close_and_retry_without_redispatch() -> Result<()> {
         "success"
     );
     let occurrence = first.occurrence.unwrap();
+    assert_eq!(
+        a.read(&head, occurrence, "read")?
+            .field::<String>("payload_outcome")?,
+        "verified"
+    );
     assert!(a.read(&head, occurrence, "train").is_ok());
     assert!(a.read(&head, closed, "train").is_ok());
     let plan = a.read(&head, closed, "read")?.one("plan")?;
@@ -372,7 +414,10 @@ fn observed_retry_keeps_the_original_closure_after_source_withdrawal() -> Result
     let descriptor = archive.capture(&b"data"[..], "text/plain", 4, Id::blob(PUBLIC))?;
     let request = payload_check_request(&archive, descriptor, "observed")?;
     let key = fixture::fixture_key(8);
-    let keys = [hex::encode(key.verifying_key().to_bytes())].into();
+    let keys = [naome_protocol::profile::PublicKey::from(
+        key.verifying_key(),
+    )]
+    .into();
     archive.resource("bytes", 8)?;
     let head = archive.snapshot("before", Default::default())?;
     let original = archive.execute_payload_check(&head, &request, &keys, &key, 50)?;
@@ -402,6 +447,166 @@ fn observed_retry_keeps_the_original_closure_after_source_withdrawal() -> Result
 }
 
 #[test]
+fn payload_checks_distinguish_budget_descriptor_and_integrity_failures() -> Result<()> {
+    for (field, value, budget, outcome) in [
+        ("length", json!(8), 4, "budget-exhausted"),
+        ("sha256", json!("00".repeat(32)), 8, "integrity-mismatch"),
+        ("sha256", json!("bad digest"), 8, "invalid-descriptor"),
+    ] {
+        let mut archive = Archive::memory()?;
+        let public = Id::blob(PUBLIC);
+        let id = archive.capture(&b"abcdefgh"[..], "text/plain", 4, public)?;
+        let mut descriptor =
+            archive.read(&archive.snapshot("input", Default::default())?, id, "read")?;
+        descriptor.fields.insert(field.into(), value);
+        let target = archive.document(&descriptor, public)?;
+        let mut request = payload_check_request(&archive, target, "check")?;
+        request.costs.insert("bytes".into(), budget);
+        archive.resource("bytes", budget)?;
+        let key = fixture::fixture_key(8);
+        let keys = [key.verifying_key().into()].into();
+        let head = archive.snapshot("plan", Default::default())?;
+        let first = archive.execute_payload_check(&head, &request, &keys, &key, 50)?;
+        let retry = archive.execute_payload_check(&head, &request, &keys, &key, 51)?;
+        assert_eq!(
+            (first.occurrence, first.closure),
+            (retry.occurrence, retry.closure)
+        );
+        let result = archive.snapshot("result", Default::default())?;
+        let occurrence = archive.read(&result, first.occurrence.unwrap(), "read")?;
+        assert_eq!(occurrence.field::<String>("payload_outcome")?, outcome);
+        assert!(!occurrence.field::<bool>("passed")?);
+        assert_eq!(
+            archive
+                .read(&result, first.closure.unwrap(), "read")?
+                .field::<String>("result")?,
+            "inconclusive"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn payload_readers_report_hash_mismatches_for_inline_and_block_storage() -> Result<()> {
+    use naome_protocol::payload::PayloadCheckOutcome;
+    use naome_protocol::store::custody::BLOCK;
+
+    let dir = tempdir()?;
+    let path = dir.path().join("archive.sqlite");
+    let archive = Archive::open(&path)?;
+    let storage = rusqlite::Connection::open(&path)?;
+    for size in [4, BLOCK + 1] {
+        let bytes = vec![1u8; size];
+        let descriptor = archive.capture(
+            &bytes[..],
+            "application/octet-stream",
+            size,
+            Id::blob(PUBLIC),
+        )?;
+        let head = archive.snapshot("input", Default::default())?;
+        // Simulate storage damage after capture, preserving the indexed length.
+        let chunk = Id::blob(&bytes).to_string();
+        let changed = if size <= BLOCK {
+            storage.execute(
+                "UPDATE objects SET data=zeroblob(length(data)) WHERE id=?",
+                [&chunk],
+            )?
+        } else {
+            storage.execute("UPDATE archive_extent_blocks SET data=zeroblob(length(data)) WHERE id=? AND ordinal=0", [&chunk])?
+        };
+        assert_eq!(changed, 1);
+        let mut output = Vec::new();
+        let error = archive
+            .materialize(&head, descriptor, "read", size as u64, &mut output)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&PayloadCheckOutcome::IntegrityMismatch),
+            "{error:#}"
+        );
+        assert!(output.is_empty());
+        let destination = dir.path().join("recovered");
+        let result = cli(
+            &path,
+            &[
+                "recover",
+                &head.id()?.to_string(),
+                &descriptor.to_string(),
+                destination.to_str().unwrap(),
+                "--bytes",
+                &size.to_string(),
+            ],
+        )?;
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains(&PayloadCheckOutcome::IntegrityMismatch.to_string())
+        );
+        assert!(!destination.exists());
+        archive.withdraw(Id::blob(&bytes))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn payload_length_is_checked_before_the_next_extent_is_read() -> Result<()> {
+    use naome_protocol::payload::PayloadCheckOutcome;
+
+    let dir = tempdir()?;
+    let path = dir.path().join("payload.sqlite");
+    let archive = Archive::open(&path)?;
+    let public = Id::blob(PUBLIC);
+    let chunk_size = naome_protocol::store::custody::BLOCK + 1;
+    let first = vec![1_u8; chunk_size];
+    let last = vec![2_u8; chunk_size];
+    let bytes = [first.as_slice(), last.as_slice()].concat();
+    let budget = bytes.len() as u64;
+    let original = archive.capture(&bytes[..], "application/octet-stream", first.len(), public)?;
+    let before = archive.snapshot("input", Default::default())?;
+    let mut document = archive.read(&before, original, "read")?;
+    document.fields.insert("length".into(), json!(budget - 1));
+    let shorter = archive.document(&document, public)?;
+    let head = archive.snapshot("lengths", [before.id()?].into())?;
+
+    // A missing physical block makes a fetch observable while its length is still indexed.
+    let db = rusqlite::Connection::open(&path)?;
+    assert_eq!(
+        db.execute(
+            "DELETE FROM archive_extent_blocks WHERE id=? AND ordinal=1",
+            [Id::blob(&last).to_string()]
+        )?,
+        1
+    );
+    for (descriptor, expected) in [
+        (shorter, PayloadCheckOutcome::IntegrityMismatch),
+        (original, PayloadCheckOutcome::InputUnavailable),
+    ] {
+        let mut output = Vec::new();
+        let error = archive
+            .materialize(&head, descriptor, "read", budget, &mut output)
+            .unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&expected), "{error:#}");
+        assert_eq!(output, first);
+        let destination = dir.path().join("recovered");
+        let result = cli(
+            &path,
+            &[
+                "recover",
+                &head.id()?.to_string(),
+                &descriptor.to_string(),
+                destination.to_str().unwrap(),
+                "--bytes",
+                &budget.to_string(),
+            ],
+        )?;
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(&expected.to_string()));
+        assert!(!destination.exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn external_payload_readback_binds_the_authorized_scope_and_outcome() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("research.sqlite");
@@ -410,7 +615,7 @@ fn external_payload_readback_binds_the_authorized_scope_and_outcome() -> Result<
     let req = payload_check_request(&archive, descriptor, "external")?;
     let key = fixture::fixture_key(8);
     let public_key = hex::encode(key.verifying_key().to_bytes());
-    let trusted = [public_key.clone()].into();
+    let trusted = [public_key.parse()?].into();
     archive.resource("bytes", 16)?;
     let before = archive.snapshot("reserved", BTreeSet::new())?;
     assert_eq!(
@@ -418,14 +623,64 @@ fn external_payload_readback_binds_the_authorized_scope_and_outcome() -> Result<
         Dispatch::Reserved
     );
 
-    for (scope, passed, error) in [
-        ("other session", Some(true), Some("wrong readback")),
-        ("session", None, Some("requires a boolean passed result")),
-        ("session", Some(false), None),
+    for (scope, execution, passed, outcome, error) in [
+        (
+            "other session",
+            "observed",
+            Some(true),
+            None,
+            Some("wrong readback"),
+        ),
+        (
+            "session",
+            "not-executed",
+            Some(true),
+            Some("verified"),
+            Some("non-execution"),
+        ),
+        (
+            "session",
+            "not-executed",
+            Some(true),
+            None,
+            Some("non-execution"),
+        ),
+        (
+            "session",
+            "not-executed",
+            None,
+            Some("budget-exhausted"),
+            Some("non-execution"),
+        ),
+        (
+            "session",
+            "observed",
+            None,
+            None,
+            Some("requires a boolean passed result"),
+        ),
+        (
+            "session",
+            "observed",
+            Some(true),
+            Some("budget-exhausted"),
+            Some("payload outcome disagrees"),
+        ),
+        (
+            "session",
+            "observed",
+            Some(false),
+            Some("unknown-code"),
+            Some("invalid payload_outcome"),
+        ),
+        ("session", "observed", Some(false), None, None),
     ] {
-        let mut fields = json!({"attempt":req.attempt,"execution":"observed"});
+        let mut fields = json!({"attempt":req.attempt,"execution":execution});
         if let Some(passed) = passed {
             fields["passed"] = json!(passed);
+        }
+        if let Some(outcome) = outcome {
+            fields["payload_outcome"] = json!(outcome);
         }
         let occurrence = put(
             &archive,
@@ -478,7 +733,75 @@ fn external_payload_readback_binds_the_authorized_scope_and_outcome() -> Result<
 }
 
 #[test]
-fn execute_rejects_a_stored_observation_without_a_checked_result() -> Result<()> {
+fn readback_reconciliation_checks_explicit_action_and_payload_before_recording() -> Result<()> {
+    let mut archive = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let descriptor = archive.capture(&b"sample A"[..], "text/plain", 4, public)?;
+    let other = archive.capture(&b"sample B"[..], "text/plain", 4, public)?;
+    let request = payload_check_request(&archive, descriptor, "paired samples")?;
+    let witness = fixture::fixture_key(8);
+    let trusted = [witness.verifying_key().into()].into();
+    archive.resource("bytes", 8)?;
+    let before = archive.snapshot("reservation", BTreeSet::new())?;
+    assert_eq!(
+        archive.reserve(&before, &request, &trusted, 50)?,
+        Dispatch::Reserved
+    );
+
+    for (operation, descriptors, expected_error) in [
+        ("observe", vec![descriptor], Some("operation differs")),
+        ("verify-payload", vec![other], Some("descriptor differs")),
+        (
+            "verify-payload",
+            vec![descriptor, other],
+            Some("ambiguous descriptor"),
+        ),
+        ("verify-payload", vec![descriptor], None),
+    ] {
+        let mut links = vec![link("decision", request.decision)];
+        links.extend(descriptors.into_iter().map(|id| link("descriptor", id)));
+        let report = put(
+            &archive,
+            Kind::Occurrence,
+            &request.subject,
+            "session",
+            json!({"attempt":request.attempt,"execution":"observed","passed":true,"operation":operation}),
+            links,
+        )?;
+        let signature = fixture::sign(&archive, report, "session", "readback", 8)?;
+        let head = archive.snapshot("readback", [before.id()?].into())?;
+        let result =
+            archive.reconcile_attempt(&head, &request.attempt, report, signature, &trusted);
+        if let Some(message) = expected_error {
+            let err = result
+                .err()
+                .expect("contradictory readback must stay pending");
+            assert!(err.to_string().contains(message), "{err:#}");
+            assert_eq!(
+                archive.reserve(&before, &request, &trusted, 51)?,
+                Dispatch::AlreadyRecorded {
+                    state: "execution-unknown".into(),
+                    witness: None
+                }
+            );
+        } else {
+            assert_eq!(result?.occurrence, report);
+            let retry = archive.execute_payload_check(&before, &request, &trusted, &witness, 52)?;
+            assert_eq!(retry.occurrence, Some(report));
+            let current = archive.snapshot("completed", [head.id()?].into())?;
+            assert_eq!(
+                archive
+                    .read(&current, retry.closure.unwrap(), "read")?
+                    .field::<String>("result")?,
+                "success"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn execute_revalidates_stored_observations_before_returning_a_closure() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("older.sqlite");
     let mut archive = Archive::open(&path)?;
@@ -487,7 +810,7 @@ fn execute_rejects_a_stored_observation_without_a_checked_result() -> Result<()>
     let key = fixture::fixture_key(8);
     let public_key = hex::encode(key.verifying_key().to_bytes());
     archive.resource("bytes", 8)?;
-    let witness = put(
+    let incomplete = put(
         &archive,
         Kind::Occurrence,
         &req.subject,
@@ -495,30 +818,70 @@ fn execute_rejects_a_stored_observation_without_a_checked_result() -> Result<()>
         json!({"attempt":req.attempt,"execution":"observed"}),
         vec![link("decision", req.decision)],
     )?;
-    fixture::sign(&archive, witness, "session", "readback", 8)?;
-    let head = archive.snapshot("older archive", BTreeSet::new())?;
-    archive.reserve(&head, &req, &[public_key.clone()].into(), 50)?;
-    // This is the persisted state produced by older versions after accepting this witness.
-    rusqlite::Connection::open(&path)?.execute(
-        "UPDATE attempts SET state='observed', witness=? WHERE id=?",
-        rusqlite::params![witness.to_string(), req.attempt],
+    let another = archive.capture(&b"other"[..], "text/plain", 4, Id::blob(PUBLIC))?;
+    let contradictory = put(
+        &archive,
+        Kind::Occurrence,
+        &req.subject,
+        "session",
+        json!({"attempt":req.attempt,"execution":"observed","passed":true}),
+        vec![link("decision", req.decision), link("descriptor", another)],
     )?;
+    let incompatible_state = put(
+        &archive,
+        Kind::Occurrence,
+        &req.subject,
+        "session",
+        json!({"attempt":req.attempt,"execution":"not-executed","passed":true,"payload_outcome":"verified"}),
+        vec![link("decision", req.decision)],
+    )?;
+    for witness in [incomplete, contradictory, incompatible_state] {
+        fixture::sign(&archive, witness, "session", "readback", 8)?;
+    }
+    let cached = put(
+        &archive,
+        Kind::Closure,
+        &req.subject,
+        "session",
+        json!({"result":"success"}),
+        vec![link("occurrence", contradictory)],
+    )?;
+    let head = archive.snapshot("older archive", BTreeSet::new())?;
+    archive.reserve(&head, &req, &[public_key.parse()?].into(), 50)?;
     let inputs = dir.path().join("request.json");
     let seed = dir.path().join("witness.key");
     std::fs::write(&inputs, serde_json::to_vec(&req)?)?;
     std::fs::write(&seed, key.to_bytes())?;
-    let output = cli(
-        &path,
-        &[
-            "execute",
-            &head.id()?.to_string(),
-            inputs.to_str().unwrap(),
-            &public_key,
-            seed.to_str().unwrap(),
-        ],
-    )?;
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("passed"));
+    let db = rusqlite::Connection::open(&path)?;
+    for (state, witness, closure, error) in [
+        ("not-executed", incompatible_state, None, "non-execution"),
+        ("observed", incomplete, None, "passed"),
+        ("observed", contradictory, None, "descriptor differs"),
+        (
+            "observed",
+            contradictory,
+            Some(cached.to_string()),
+            "descriptor differs",
+        ),
+    ] {
+        // Model the previously persisted attempt, including an already cached closure.
+        db.execute(
+            "UPDATE attempts SET state=?, witness=?, closure=? WHERE id=?",
+            rusqlite::params![state, witness.to_string(), closure, req.attempt],
+        )?;
+        let output = cli(
+            &path,
+            &[
+                "execute",
+                &head.id()?.to_string(),
+                inputs.to_str().unwrap(),
+                &public_key,
+                seed.to_str().unwrap(),
+            ],
+        )?;
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(error));
+    }
     Ok(())
 }
 
@@ -538,7 +901,10 @@ fn execution_and_externally_supplied_readbacks_respect_source_rights_during_cli_
     let result = archive.execute_payload_check(
         &before,
         &req,
-        &[hex::encode(key.verifying_key().to_bytes())].into(),
+        &[naome_protocol::profile::PublicKey::from(
+            key.verifying_key(),
+        )]
+        .into(),
         &key,
         50,
     )?;
@@ -671,7 +1037,7 @@ fn observation_value_reduces_equivalent_masses_when_raw_losses_overflow() -> Res
 
 #[test]
 fn planner_keeps_infeasible_and_uninformative_alternatives() -> Result<()> {
-    use naome_protocol::investigation::Selection;
+    use naome_protocol::investigation::{ProposalOutcome, ProposalRejection, Selection};
     let a = Archive::memory()?;
     let q = put(
         &a,
@@ -695,19 +1061,58 @@ fn planner_keeps_infeasible_and_uninformative_alternatives() -> Result<()> {
     let other = plan(1, json!([[1, 1]]))?;
     let costly = plan(3, json!([[1, 0], [0, 1]]))?;
     let s = a.snapshot("selection", BTreeSet::new())?;
-    let selection = a.select(
-        &s,
-        &Selection {
+    let restricted = a.document(&a.read(&s, costly, "read")?, Id::blob(READ_ONLY))?;
+    let options = a.snapshot("available options", [s.id()?].into())?;
+    for (alternative, grant) in [(costly, PUBLIC), (restricted, READ_ONLY)] {
+        let request = Selection {
             question: q,
-            proposals: [chosen, other, costly].into(),
+            proposals: [chosen, other, alternative].into(),
             ceilings: [("samples".into(), 1)].into(),
             objective: "decision loss".into(),
             loss_unit: "points".into(),
-        },
-    )?;
-    let d = a.read(&a.snapshot("result", [s.id()?].into())?, selection, "read")?;
-    assert_eq!(d.one("selected")?, chosen);
-    assert_eq!(d.roles("proposal").count(), 3);
+        };
+        let selection = a.select(&options, &request)?;
+        assert_eq!(a.select_at(options.id()?, &request)?, selection);
+        let result = a.snapshot("result", [options.id()?].into())?;
+        let d = a.read(&result, selection, "read")?;
+        assert_eq!(d.one("selected")?, chosen);
+        let outcomes: Vec<ProposalOutcome> = d.field("proposal_outcomes")?;
+        assert_eq!(outcomes.len(), 3);
+        let mut proposals = [chosen, other, alternative];
+        proposals.sort();
+        assert!(d.roles("proposal").eq(proposals));
+        for (proposal, outcome) in proposals.into_iter().zip(outcomes) {
+            let expected = if proposal == alternative {
+                ProposalOutcome::Ineligible {
+                    reason: ProposalRejection::ResourceCeiling,
+                }
+            } else {
+                ProposalOutcome::Scored {
+                    gain_numerator: if proposal == chosen { 8 } else { -2 },
+                    denominator: 2u128.try_into()?,
+                }
+            };
+            assert_eq!(outcome, expected);
+        }
+        assert_eq!(
+            naome_protocol::wire::Record::decode(&a.resolve(&result, selection, "read")?)?.access,
+            Id::blob(grant)
+        );
+        // Older selections can carry a public envelope even for restricted proposals.
+        let public_envelope = a.document(&d, Id::blob(PUBLIC))?;
+        let exported = a.snapshot("training export", [result.id()?].into())?;
+        let training = a.export(&exported, "train")?;
+        for id in [selection, public_envelope] {
+            assert_eq!(
+                a.resolve_head(exported.id()?, id, "train").is_ok(),
+                grant == PUBLIC
+            );
+            assert_eq!(
+                training.packets.iter().any(|packet| packet.id == id),
+                grant == PUBLIC
+            );
+        }
+    }
     Ok(())
 }
 
@@ -870,7 +1275,7 @@ fn survey_gain_uses_the_unit_of_the_registered_losses() -> Result<()> {
             vec![link("question", question)],
         )?;
         let head = db.snapshot("proposed survey", Default::default())?;
-        let id = db.select(
+        let selection = db.select(
             &head,
             &Selection {
                 question,
@@ -879,20 +1284,51 @@ fn survey_gain_uses_the_unit_of_the_registered_losses() -> Result<()> {
                 objective: "habitat loss".into(),
                 loss_unit: requested_unit.into(),
             },
-        )?;
+        );
+        if requested_unit != "hectare-days" {
+            assert_eq!(
+                selection.unwrap_err().downcast_ref(),
+                Some(&naome_protocol::investigation::SelectionRequestMismatch::LossUnit)
+            );
+            continue;
+        }
+        let id = selection?;
         let result = db.read(&db.snapshot("selection", [head.id()?].into())?, id, "read")?;
         assert_eq!(result.roles("selected").next(), selected.then_some(plan));
         assert_eq!(
             result.fields["status"],
             if selected { "selected" } else { "abstained" }
         );
-        let score = &result.fields["scores_in_proposal_order"][0];
+        let score = &result.fields["proposal_outcomes"][0];
         if plan_unit == "hectare-days" && plan_unit == requested_unit {
+            assert_eq!(score["outcome"], "scored");
             assert_eq!(score["denominator"], "2");
             assert_eq!(score["gain_numerator"], if selected { "8" } else { "-2" });
         } else {
-            assert!(score["open"].is_string() && score.get("gain_numerator").is_none());
+            assert_eq!(
+                score,
+                &json!({"outcome":"ineligible","reason":"loss_unit_mismatch"})
+            );
         }
     }
     Ok(())
+}
+
+#[test]
+fn proposal_scores_require_canonical_integers_and_a_positive_denominator() {
+    use naome_protocol::investigation::ProposalOutcome;
+    for (numerator, denominator) in [
+        ("00", "1"),
+        ("-0", "1"),
+        ("1", "+2"),
+        ("1", "0"),
+        ("1", "-2"),
+    ] {
+        assert!(
+            serde_json::from_value::<ProposalOutcome>(json!({
+                "outcome":"scored", "gain_numerator":numerator, "denominator":denominator
+            }))
+            .is_err()
+        );
+    }
 }

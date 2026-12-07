@@ -4,7 +4,7 @@ mod replication;
 mod review;
 pub(super) mod tree;
 pub use replication::Pull;
-pub use review::{Federation, Review};
+pub use review::{Federation, Review, ReviewOpenReason, ReviewOutcome};
 pub use tree::PageIo;
 
 use super::{Archive, ObjectAvailability, insert, validate};
@@ -75,10 +75,10 @@ pub struct Head {
 }
 impl Head {
     pub fn manifest(&self) -> Result<super::Manifest> {
-        let parents = self.origins.clone();
+        super::inventory::validate_parents(&self.origins)?;
         Ok(super::Manifest {
             source: self.source.clone(),
-            parents,
+            parents: self.origins.clone(),
             inventory: self.inventory,
             count: self.count,
             custody: Id::blob(&serde_json::to_vec(self)?),
@@ -197,8 +197,7 @@ impl Archive {
             !source.is_empty()
                 && source.len() <= 256
                 && items.len() <= MEMBERS
-                && (!items.is_empty() || !bootstrap_members)
-                && origins.len() <= super::inventory::MAX_MANIFEST_PARENTS,
+                && (!items.is_empty() || !bootstrap_members),
             "invalid source or batch size"
         );
         let previous = parent.map(|id| self.custody_head(id)).transpose()?;

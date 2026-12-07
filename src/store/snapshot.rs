@@ -1,5 +1,5 @@
 //! Snapshot identity, local catalog storage, and scoped manifest reads.
-use super::Archive;
+use super::{Archive, ArchiveError};
 use crate::{
     profile::PUBLIC,
     wire::{Id, Record},
@@ -258,7 +258,7 @@ impl<'a> InventoryReader<'a> {
         match &self.view {
             InventoryView::Materialized(snapshot) => self.archive.deposit_manifest(snapshot),
             InventoryView::Paged(manifest) => {
-                self.archive.blob(&manifest.bytes()?, Id::blob(PUBLIC))
+                Ok(self.archive.blob(&manifest.bytes()?, Id::blob(PUBLIC))?.id)
             }
         }
     }
@@ -385,6 +385,42 @@ impl<'a> InventoryReader<'a> {
 
     pub(crate) fn resolve(&self, id: Id) -> Result<(Vec<u8>, Id)> {
         self.resolve_for(id, "read")
+    }
+
+    /// Check the grant and stored length before fetching any bytes of an ordered chunk.
+    pub(crate) fn resolve_chunk(
+        &self,
+        id: Id,
+        remaining: u64,
+        usage: super::AccessUse<'_>,
+    ) -> Result<(Vec<u8>, Id)> {
+        use crate::payload::PayloadCheckOutcome::{
+            InputUnavailable, IntegrityMismatch, InvalidDescriptor,
+        };
+        ensure!(!id.is_record(), InvalidDescriptor);
+        self.archive.with_read_view(|| {
+            let access = self
+                .read_access(id, matches!(usage, super::AccessUse::Purpose("read")))
+                .context(InputUnavailable)?;
+            self.archive
+                .check_access(access, |policy| usage.permits(policy))
+                .context(InputUnavailable)?;
+            ensure!(
+                self.archive.size(id).context(InputUnavailable)? as u64 <= remaining,
+                IntegrityMismatch
+            );
+            self.archive
+                .raw_catalog_bytes(id)
+                .map_err(|error| {
+                    let outcome = if error.is::<crate::wire::IdentityMismatch>() {
+                        IntegrityMismatch
+                    } else {
+                        InputUnavailable
+                    };
+                    error.context(outcome)
+                })?
+                .context(InputUnavailable)
+        })
     }
 
     fn resolve_for(&self, id: Id, purpose: &str) -> Result<(Vec<u8>, Id)> {
@@ -570,7 +606,7 @@ impl Archive {
     }
 
     pub fn deposit_manifest(&self, snapshot: &Snapshot) -> Result<Id> {
-        self.blob(&snapshot.manifest.bytes()?, Id::blob(PUBLIC))
+        Ok(self.blob(&snapshot.manifest.bytes()?, Id::blob(PUBLIC))?.id)
     }
 
     pub fn snapshot(&self, source: &str, parents: BTreeSet<Id>) -> Result<Snapshot> {
@@ -580,6 +616,7 @@ impl Archive {
     /// Seal all locally available members without materializing the inventory. A compatible
     /// full parent reuses its trees and reads only catalog rows deposited since that parent.
     pub fn snapshot_id(&self, source: &str, parents: BTreeSet<Id>) -> Result<Id> {
+        inventory::validate_parents(&parents)?;
         let tx = if self.db.is_autocommit() {
             Some(rusqlite::Transaction::new_unchecked(
                 &self.db,
@@ -701,15 +738,11 @@ impl Archive {
         )?;
         let mut rows = query.query([source])?;
         let mut full = None;
-        let ambiguity = if source.is_some() {
-            "continuation requires exactly one full local tip; select --parent explicitly"
-        } else {
-            "continuation requires exactly one full local tip; specify the source or --parent"
-        };
+        let mut competing_append = false;
         while let Some(row) = rows.next()? {
             let id: Id = row.get::<_, String>(0)?.parse()?;
             if let Some(water) = row.get::<_, Option<i64>>(1)? {
-                ensure!(full.is_none(), "{ambiguity}");
+                ensure!(full.is_none(), ArchiveError::AmbiguousTip);
                 full = Some((id, water, row.get::<_, i64>(2)?, row.get::<_, String>(3)?));
             } else {
                 let tip = self.custody_head(id)?;
@@ -719,11 +752,13 @@ impl Archive {
                     || tip.parent.is_some_and(|parent| {
                         tip.origins.len() == 1 && tip.origins.contains(&parent)
                     });
-                ensure!(!append, "{ambiguity}");
+                competing_append |= append;
             }
         }
         drop(rows);
-        let (parent, water, epoch, source) = full.context(ambiguity)?;
+        let (parent, water, epoch, source) = full.ok_or(ArchiveError::NoFullTip)?;
+        ensure!(!competing_append, ArchiveError::AmbiguousTip);
+        self.snapshot_header(parent)?;
         let head = if (water, epoch) == self.archive_revision()? {
             parent
         } else {
@@ -1089,11 +1124,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn continuing_a_cached_full_seal_checks_its_logical_parents() -> Result<()> {
+        let archive = Archive::memory()?;
+        let mut manifest = archive.snapshot("valid", BTreeSet::new())?.manifest;
+        manifest.source = "cached".into();
+        manifest.parents = [Id::record(b"question")].into();
+        let id = manifest.id()?.to_string();
+        archive.register_snapshot(&manifest, false)?;
+        archive
+            .db
+            .execute("INSERT INTO custody_tips VALUES('cached',?)", [&id])?;
+        let (water, epoch) = archive.archive_revision()?;
+        archive.db.execute(
+            "INSERT INTO archive_seals(id,source,parents,high_water,epoch,withdrawal_serial)
+             VALUES(?,'cached',?,?,?,0)",
+            params![id, serde_json::to_string(&manifest.parents)?, water, epoch],
+        )?;
+        let error = archive.continue_snapshot("cached").unwrap_err();
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&ArchiveError::InvalidSnapshotParent)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn an_earlier_cut_inherits_withheld_evidence_from_the_review_view() -> Result<()> {
         let archive = Archive::memory()?;
         let public = Id::blob(PUBLIC);
-        let sample = archive.blob(b"protected sample", public)?;
-        let method = archive.blob(b"shared method", public)?;
+        let sample = archive.blob(b"protected sample", public)?.id;
+        let method = archive.blob(b"shared method", public)?.id;
         let mut sealed = archive.snapshot("precommitment", Default::default())?;
         let review = archive.seal_members_withheld(
             "review",
