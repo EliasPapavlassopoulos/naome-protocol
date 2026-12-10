@@ -6,7 +6,7 @@ use naome_protocol::{
     evaluation::{QuestionCoverageReason, ReadStatus, assess, default_byte_limit, deposit_receipt},
     fixture,
     profile::{Document, Kind, PUBLIC, READ_ONLY, link},
-    store::Archive,
+    store::{Archive, ArchiveError},
     wire::Id,
 };
 use serde_json::{Value, json};
@@ -944,6 +944,22 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
         assert_eq!(error["argument"], json!(argument));
     }
     assert_eq!(fs::read(&path)?, before_rejection);
+    for field in ["previous_receipts", "required_notices"] {
+        let mut query = original["fields"]["original_query"].clone();
+        query[field] = json!([argument, argument]);
+        let rejected = invoke_stdin(
+            &path,
+            root,
+            &["assess", identifier(&head), "-"],
+            &serde_json::to_vec(&query)?,
+        )?;
+        assert!(!rejected.status.success());
+        let error: Value = serde_json::from_slice(&rejected.stderr)?;
+        assert_eq!(error["code"], "duplicate_query_reference");
+        assert_eq!(error["field"], field);
+        assert_eq!(error["id"], json!(argument));
+    }
+    assert_eq!(fs::read(&path)?, before_rejection);
     let mut obsolete = original.clone();
     obsolete["fields"]["original_transcript"]["obligations"] = json!([]);
     let obsolete = document(root, &path, obsolete)?;
@@ -1180,11 +1196,16 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
         let evidence = archive
             .blob(b"row 1 was transcribed twice", Id::blob(PUBLIC))?
             .id;
-        let notice = put(
-            Kind::Notice,
-            json!({"action":"correct-input","reason":"transcription error","coverage":rows}),
-            vec![link("source-version", data), link("evidence", evidence)],
-        )?;
+        let correct = |target| {
+            put(
+                Kind::Notice,
+                json!({"action":"correct-input","reason":"transcription error","coverage":rows}),
+                vec![link("source-version", target), link("evidence", evidence)],
+            )
+        };
+        let notice = correct(data)?;
+        let payload = Id::blob(csv);
+        let payload_notice = correct(payload)?;
         let signature = fixture::sign(&archive, notice, "lab", "input-correction", 1)?;
         let key = hex::encode(fixture::fixture_key(1).verifying_key().to_bytes());
         let policy = fixture::put(
@@ -1219,6 +1240,10 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
             let records = report["records"].as_array().unwrap();
             assert!(records.iter().any(|r| r["id"] == json!(observation)));
             assert_eq!(records.iter().any(|r| r["id"] == json!(notice)), expected);
+            assert_eq!(
+                records.iter().any(|r| r["id"] == json!(payload_notice)),
+                expected
+            );
         }
         let limited = inspect(corrected, "1")?;
         assert_eq!(limited["limited_coverage"], true);
@@ -1235,8 +1260,6 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
                 .contains(&json!(expected_limit))
         );
 
-        // The CSV is either the cited blob or the descriptor's only chunk.
-        let payload = Id::blob(csv);
         archive.withdraw(payload)?;
         let withdrawn = archive.snapshot_id("measurements", [corrected].into())?;
         let report = inspect(withdrawn, "100")?;
@@ -1251,6 +1274,7 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
         let records = report["records"].as_array().unwrap();
         assert!(records.iter().any(|r| r["id"] == json!(observation)));
         assert!(records.iter().any(|r| r["id"] == json!(notice)));
+        assert!(records.iter().any(|r| r["id"] == json!(payload_notice)));
     }
     Ok(())
 }
@@ -1355,6 +1379,25 @@ fn label_selectors_are_exclusive_at_every_horizon_and_on_training_readback() -> 
     assert!(!receipt.horizon_complete);
     let view = archive.snapshot("receipts", [case.published].into())?;
     for id in [partial, case.receipts[2]] {
+        for name in ["", "  "] {
+            let failed = invoke(
+                &path,
+                root,
+                &[
+                    "label",
+                    &view.id()?.to_string(),
+                    &id.to_string(),
+                    "synthetic",
+                    "--check",
+                    name,
+                ],
+            )?;
+            assert!(!failed.status.success());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&failed.stderr)?["code"],
+                "invalid_label_selector"
+            );
+        }
         let before = fs::read(&path)?;
         let failed = invoke(
             &path,
@@ -1515,6 +1558,71 @@ fn question_distinguishes_external_and_malformed_assessments_from_native_reports
 }
 
 #[test]
+fn withdrawn_manifest_prevents_receipt_deposit_on_both_inventory_paths() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("archive.sqlite");
+    let archive = Archive::open(&path)?;
+    let case = fixture::seed(&archive)?;
+    let snapshot = archive.head(case.s0)?;
+    let mut query = case.queries[2].clone();
+    let (original, _) = archive.assess_and_deposit(case.s0, &query)?;
+    assert!(archive.replay_local_assessment(original)?.matches);
+    query.budget += 1;
+    let receipt = assess(&archive, &snapshot, &query)?;
+    archive.withdraw(case.s0)?;
+    let before = fs::read(&path)?;
+    let rejected = invoke_stdin(
+        &path,
+        root,
+        &["assess", &case.s0.to_string(), "-"],
+        &serde_json::to_vec(&query)?,
+    )?;
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rejected.stderr)?["code"],
+        "snapshot_manifest_withdrawn"
+    );
+    let error = deposit_receipt(&archive, &snapshot, &query, &receipt).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ArchiveError>(),
+        Some(&ArchiveError::SnapshotManifestWithdrawn)
+    );
+    assert_eq!(fs::read(&path)?, before);
+    Ok(())
+}
+
+#[test]
+fn repeated_query_references_fail_at_every_public_assessment_entry_point() -> Result<()> {
+    use naome_protocol::evaluation::DuplicateQueryReference;
+    let db = Archive::memory()?;
+    let case = fixture::seed(&db)?;
+    let head = db.head(case.s0)?;
+    let receipt = assess(&db, &head, &case.queries[2])?;
+    for (field, id) in [
+        ("previous_receipts", case.receipts[2]),
+        ("required_notices", case.calibration),
+    ] {
+        let mut query = case.queries[2].clone();
+        if field == "previous_receipts" {
+            query.previous_receipts = vec![id, id];
+        } else {
+            query.required_notices = vec![id, id];
+        }
+        for error in [
+            assess(&db, &head, &query).unwrap_err(),
+            deposit_receipt(&db, &head, &query, &receipt).unwrap_err(),
+            db.assess_and_deposit(case.s0, &query).unwrap_err(),
+        ] {
+            let duplicate = error.downcast_ref::<DuplicateQueryReference>().unwrap();
+            assert_eq!((duplicate.field, duplicate.id), (field, id));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn failed_assess_leaves_no_pending_manifest_and_can_be_retried() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
@@ -1535,7 +1643,10 @@ fn failed_assess_leaves_no_pending_manifest_and_can_be_retried() -> Result<()> {
     for _ in 0..2 {
         let failed = invoke(&path, root, &["assess", &head, "query.json"])?;
         assert!(!failed.status.success());
-        assert!(String::from_utf8_lossy(&failed.stderr).contains("duplicate or empty role"));
+        let error: Value = serde_json::from_slice(&failed.stderr)?;
+        assert_eq!(error["code"], "duplicate_query_reference");
+        assert_eq!(error["field"], "required_notices");
+        assert_eq!(error["id"], json!(notice));
         assert_eq!(run(&path, root, &["status"])?, status);
         assert_eq!(run(&path, root, &["snapshot", "atomic receipt"])?, head);
     }
@@ -2389,6 +2500,7 @@ fn archive_open_checks_object_definitions_with_and_without_a_search_index() -> R
         "DROP TRIGGER archive_catalog_append",
         "DROP TABLE reservation_ledger",
         "DROP VIEW available_releases; CREATE VIEW available_releases AS SELECT head FROM releases",
+        "ALTER TABLE rep_search_entries RENAME COLUMN has_omissions TO coverage",
         "DROP INDEX rep_search_sources_entry",
         "DROP INDEX custody_restricted_heads;
          CREATE INDEX custody_restricted_heads ON custody_heads(id)
@@ -2537,5 +2649,173 @@ fn search_and_preparation_require_an_existing_archive() -> Result<()> {
             .success()
     );
     assert_eq!(fs::metadata(&path)?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn failed_inputs_and_clearing_an_unset_pin_leave_the_archive_absent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let db = root.join("destination");
+    let head = Id::blob(b"head").to_string();
+    for args in [
+        vec!["blob", "missing-input"],
+        vec!["wire", "missing-input"],
+        vec!["custody", "pull", "missing-origin", &head],
+        vec!["search-head", &head],
+        vec!["discover", &head, "--kind", "typo"],
+        vec!["find", "term", "--kind", "typo"],
+    ] {
+        let output = invoke(&db, root, &args)?;
+        assert!(!output.status.success(), "{args:?}");
+        if args.contains(&"--kind") {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stderr)?["code"],
+                "invalid_arguments"
+            );
+        }
+        assert!(!db.exists(), "{args:?}");
+    }
+    assert!(run(&db, root, &["search-head", "--clear"])?.is_null());
+    assert!(!db.exists());
+    run(&db, root, &["init"])?;
+    assert!(run(&db, root, &["search-head", "--clear"])?.is_null());
+    Ok(())
+}
+
+#[test]
+fn federation_identifies_each_source_open_failure_even_with_a_saved_receipt() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let unsupported = root.join("incompatible");
+    fs::write(&unsupported, [])?;
+    let missing = root.join("missing");
+    let first = Id::blob(b"first").to_string();
+    let second = Id::blob(b"second").to_string();
+    let federation = json!([{"head":first, "db":unsupported}, {"head":second,"db":missing}]);
+    let response = invoke_stdin(
+        &root.join("review"),
+        root,
+        &["custody", "review", "-", &first, "--receipt"],
+        &serde_json::to_vec(&federation)?,
+    )?;
+    assert!(
+        response.status.success(),
+        "{}",
+        String::from_utf8_lossy(&response.stderr)
+    );
+    let value: Value = serde_json::from_slice(&response.stdout)?;
+    assert!(value["receipt"].is_string());
+    let report = &value["report"];
+    assert_eq!(report["standing"], "open");
+    assert_eq!(
+        report["source_errors"][&first],
+        "unsupported_archive_schema"
+    );
+    assert_eq!(report["source_errors"][&second], "archive_not_found");
+    assert!(!missing.exists());
+    assert!(fs::read(unsupported)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn exact_search_distinguishes_unreadable_content_from_an_absent_or_withheld_member() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("archive");
+    let db = Archive::open(&path)?;
+    let public = Id::blob(PUBLIC);
+    let withheld = db.blob(br#"{"purposes":[],"version":1}"#, public)?.id;
+    let private = db.blob(b"private", withheld)?.id;
+    let visible = db.blob(b"visible", public)?.id;
+    let head = db
+        .snapshot_id("data quality", Default::default())?
+        .to_string();
+    drop(db);
+    let lookup = |id: Id| invoke(&path, root, &["find", &id.to_string(), "--head", &head]);
+    let intact = lookup(visible)?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&intact.stdout)?["hits"][0]["id"],
+        json!(visible)
+    );
+    // Simulate content that no longer matches the stored checksum in this disposable archive.
+    let conn = rusqlite::Connection::open(&path)?;
+    for id in [visible, private] {
+        assert_eq!(
+            conn.execute("UPDATE objects SET data=x'00' WHERE id=?", [id.to_string()])?,
+            1
+        );
+    }
+    drop(conn);
+    let damaged = lookup(visible)?;
+    assert!(!damaged.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&damaged.stderr)?["code"],
+        "archive_read_failed"
+    );
+    let absent = lookup(Id::blob(b"absent"))?;
+    let hidden = lookup(private)?;
+    assert!(absent.status.success() && hidden.status.success());
+    assert_eq!(absent.stdout, hidden.stdout);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&hidden.stdout)?["hits"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn search_session_refreshes_withdrawals_schema_and_replaced_archives_between_lines() -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+    for journal in ["delete", "wal"] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let path = root.join("archive");
+        let public = Id::blob(PUBLIC);
+        let db = Archive::open(&path)?;
+        let conn = rusqlite::Connection::open(&path)?;
+        let selected: String =
+            conn.pragma_update_and_check(None, "journal_mode", journal, |row| row.get(0))?;
+        assert_eq!(selected, journal);
+        let id = db.blob(b"reading", public)?.id;
+        let head = db.snapshot_id("first", Default::default())?;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nao"))
+            .args(["--db"])
+            .arg(&path)
+            .arg("search-session")
+            .env_remove("NAOME_SEARCH_MODEL")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut request = |id: Id| -> Result<Value> {
+            writeln!(input, "{}", json!({"op":"find","query":id}))?;
+            let mut line = String::new();
+            output.read_line(&mut line)?;
+            Ok(serde_json::from_str(&line)?)
+        };
+        assert_eq!(request(id)?["ok"]["head"], json!(head));
+        db.withdraw(id)?;
+        assert_eq!(request(id)?["ok"]["hits"], json!([]));
+        drop(db);
+        conn.execute_batch("CREATE TABLE unrelated (id INTEGER)")?;
+        assert_eq!(request(id)?["code"], "unsupported_archive_schema");
+        conn.execute_batch("DROP TABLE unrelated")?;
+        assert_eq!(request(id)?["ok"]["head"], json!(head));
+        drop(conn);
+        fs::rename(&path, root.join("previous"))?;
+        let replacement = Archive::open(&path)?;
+        let next = replacement.blob(b"new reading", public)?.id;
+        let new_head = replacement.snapshot_id("second", Default::default())?;
+        let result = request(next)?;
+        assert_eq!(result["ok"]["head"], json!(new_head));
+        assert_eq!(result["ok"]["hits"][0]["id"], json!(next));
+        drop(input);
+        assert!(child.wait()?.success());
+    }
     Ok(())
 }

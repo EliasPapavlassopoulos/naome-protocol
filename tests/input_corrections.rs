@@ -78,6 +78,146 @@ impl Study<'_> {
 }
 
 #[test]
+fn custody_routes_known_corrections_only_to_uses_of_their_declared_targets() -> Result<()> {
+    use naome_protocol::store::custody::{Federation, ReviewOutcome};
+    let archive = Archive::memory()?;
+    let study = Study { archive: &archive };
+    let source = archive.blob(b"original table", Id::blob(PUBLIC))?.id;
+    let evidence = archive.blob(b"comparison table", Id::blob(PUBLIC))?.id;
+    let scope = json!({"profile":"table-rows","selector":{"ranges":[[0,1]]}});
+    let reading = |id| {
+        study.record(
+            Kind::Occurrence,
+            json!({}),
+            vec![study.use_source(id, &scope)],
+        )
+    };
+    let affected = reading(source)?;
+    let control = reading(evidence)?;
+    let (notice, _) = study.notice(source, &scope, evidence, ISSUER)?;
+    let mut expected = std::collections::BTreeSet::from([notice]);
+    for action in ["withdraw", "challenge", "replace"] {
+        expected.insert(study.record(
+            Kind::Notice,
+            json!({"action":action,"reason":"source requires reassessment"}),
+            vec![link("target", source), link("evidence", evidence)],
+        )?);
+    }
+    let head = archive.snapshot_id("corrected table", Default::default())?;
+    let federation = Federation::new([head].into())?;
+    let review = |id| federation.corrections(&[(&archive, head)], id, 1000);
+    for id in [source, affected] {
+        assert_eq!(review(id)?.notices, expected);
+    }
+    for id in [evidence, control] {
+        assert_eq!(review(id)?.outcome, ReviewOutcome::Outside);
+    }
+    Ok(())
+}
+
+#[test]
+fn custody_routes_calibration_notices_by_declared_endpoints() -> Result<()> {
+    use naome_protocol::store::custody::{Federation, ReviewOpenReason, ReviewOutcome};
+    let archive = Archive::memory()?;
+    let study = Study { archive: &archive };
+    let cal = study.record(Kind::Calibration, json!({"mode":"axial"}), vec![])?;
+    let report = study.record(Kind::Occurrence, json!({"bias":80}), vec![])?;
+    let target = study.record(Kind::Claim, json!({}), vec![])?;
+    let citation = study.record(Kind::Claim, json!({}), vec![link("evidence", report)])?;
+    let notice = study.record(
+        Kind::Notice,
+        json!({"bias":80}),
+        vec![
+            link("calibration", cal),
+            link("evidence", report),
+            link("target", target),
+        ],
+    )?;
+    let head = archive.snapshot_id("calibration report", Default::default())?;
+    let view = Federation::new([head].into())?;
+    for id in [cal, target] {
+        assert_eq!(
+            view.corrections(&[(&archive, head)], id, 1000)?.notices,
+            [notice].into()
+        );
+    }
+    for id in [report, citation] {
+        assert_eq!(
+            view.corrections(&[(&archive, head)], id, 1000)?.outcome,
+            ReviewOutcome::Outside
+        );
+    }
+    let other = study.record(Kind::Calibration, json!({"mode":"radial"}), vec![])?;
+    study.record(
+        Kind::Notice,
+        json!({"bias":80}),
+        vec![
+            link("calibration", cal),
+            link("calibration", other),
+            link("evidence", report),
+        ],
+    )?;
+    let next = archive.snapshot_id("ambiguous calibration", [head].into())?;
+    let view = Federation::new([next].into())?;
+    assert_eq!(
+        view.corrections(&[(&archive, next)], report, 1000)?.outcome,
+        ReviewOutcome::Open {
+            reason: ReviewOpenReason::IncompleteCoverage
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn mixed_notice_impact_keeps_explicit_targets_independent_of_calibration_limits() -> Result<()> {
+    let archive = Archive::memory()?;
+    let study = Study { archive: &archive };
+    let calibration = study.record(Kind::Calibration, json!({}), vec![])?;
+    let target = study.record(Kind::Claim, json!({}), vec![])?;
+    let reading = |mode: &str, event: i64| {
+        study.record(
+            Kind::Occurrence,
+            json!({"mode":mode,"event":event,"gauge":"A"}),
+            vec![link("calibration", calibration)],
+        )
+    };
+    let affected = reading("axial", 3)?;
+    let other_mode = reading("radial", 3)?;
+    reading("axial", 7)?;
+    let argument = study.record(
+        Kind::Argument,
+        json!({"method":"recorded-difference"}),
+        vec![link("reading", other_mode), link("claim", target)],
+    )?;
+    let label = study.record(
+        Kind::Label,
+        json!({"check":"arithmetic replay"}),
+        vec![link("argument", argument)],
+    )?;
+    for action in ["challenge", "replace", "withdraw"] {
+        let notice = study.record(
+            Kind::Notice,
+            json!({"action":action,"mode":"axial","interval":[3,3],"bias":2}),
+            vec![link("target", target), link("calibration", calibration)],
+        )?;
+        let head = archive.snapshot("instrument correction", Default::default())?;
+        let impact = archive.impact_head(head.id()?, notice, 1000, None)?;
+        assert_eq!(impact, archive.impact(&head, notice, 1000)?);
+        assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
+        let mut expected = std::collections::BTreeMap::from([
+            ("claim".into(), [target].into()),
+            ("occurrence".into(), [affected].into()),
+        ]);
+        if action != "withdraw" {
+            expected.insert("argument".into(), [argument].into());
+            expected.insert("label".into(), [label].into());
+        }
+        assert_eq!(impact.by_kind, expected, "{action}");
+    }
+    Ok(())
+}
+
+#[test]
 fn input_corrections_always_use_source_version_authority() -> Result<()> {
     let archive = Archive::memory()?;
     let study = Study { archive: &archive };

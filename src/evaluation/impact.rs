@@ -1,7 +1,9 @@
+mod calibration_warrants;
+
 use super::{
     EvidenceView, ReadInventory,
     calibration_identity::CalibrationIdentities,
-    correction::{MeasurementUse, Notice},
+    correction::{CalibrationLimits, MeasurementUse, Notice},
     dependency_correction::{
         CorrectionImpact, DependencyCorrection, correction_keys, correction_signature,
     },
@@ -132,25 +134,22 @@ impl Archive {
         let input_correction = DependencyCorrection::is_correction(&n)
             .then(|| DependencyCorrection::parse(&n, horizon))
             .transpose()?;
-        let calibration = input_correction.is_none() && n.roles("calibration").next().is_some();
-        let (initial, correction) = if calibration {
-            (
-                BTreeSet::from([n.one("calibration")?]),
-                Some(correction_notice.calibration_limits()?),
-            )
-        } else if input_correction.is_some() {
-            (BTreeSet::new(), None)
-        } else {
-            let targets = correction_notice.target_endpoints();
-            ensure!(!targets.is_empty(), "missing notice target");
-            (targets, None)
-        };
-        let withdrawal =
-            !calibration && n.fields.get("action").and_then(Value::as_str) == Some("withdraw");
+        let has_calibration = input_correction.is_none() && n.roles("calibration").next().is_some();
+        let targets = correction_notice.target_endpoints();
+        ensure!(
+            input_correction.is_some() || has_calibration || !targets.is_empty(),
+            "missing notice target"
+        );
         let (inventory, mut frontier, unscanned) = ReadInventory::bounded(horizon, budget)?;
         let docs = &inventory.documents;
-        let mut foreign_uses = BTreeSet::new();
+        let evidence = EvidenceView {
+            store: self,
+            horizon,
+            inventory: &inventory,
+        };
+        let mut identities = CalibrationIdentities::default();
         let mut correction_authority = None;
+        let mut selected_policy = None;
         if let Some(policy_id) = policy
             && unscanned.is_none()
             && (frontier.is_empty() || input_correction.is_some())
@@ -169,20 +168,8 @@ impl Archive {
                     inventory.attestations(notice),
                 );
             } else {
-                let evidence = EvidenceView {
-                    store: self,
-                    horizon,
-                    inventory: &inventory,
-                };
-                let identities = CalibrationIdentities::admit(&evidence, &policy, budget)?;
-                foreign_uses = identities.affected_uses(
-                    &evidence,
-                    notice,
-                    &n,
-                    docs.keys().copied(),
-                    budget,
-                    &mut frontier,
-                )?;
+                identities = CalibrationIdentities::admit(&evidence, &policy, budget)?;
+                selected_policy = Some(policy);
             }
         }
         if let Some(correction) = input_correction {
@@ -197,114 +184,308 @@ impl Archive {
                 correction_authority,
             );
         }
-        let argument_excluded = |id: Id, argument: &Document| {
-            !foreign_uses.contains(&id)
-                && argument.kind == Kind::Argument
-                && MeasurementUse::for_argument(argument, |id| docs.get(&id)).is_some_and(
-                    |measurement| {
-                        correction_notice.excludes_current_withdrawal(&argument.scope, measurement)
-                    },
-                )
+        // A mixed notice has two independent routes. Limits on a calibration use
+        // do not narrow an explicit challenge, and a target cannot widen the calibration.
+        let mut affected = BTreeSet::new();
+        let linked_uses = |frontier: &mut BTreeSet<Id>| {
+            identities.affected_uses(
+                &evidence,
+                notice,
+                &n,
+                docs.keys().copied(),
+                budget,
+                frontier,
+            )
         };
-        let mut dependents = BTreeMap::<Id, Vec<Id>>::new();
-        let mut excluded_uses = BTreeSet::new();
-        let mut direct = BTreeSet::new();
-        for (&id, d) in docs {
-            if matches!(d.kind, Kind::Notice | Kind::Attestation | Kind::Policy) {
-                continue;
-            }
-            // A different differential bias can change scores and bounds while arithmetic replay passes.
-            if d.kind == Kind::Label
-                && d.fields.get("check").and_then(Value::as_str) == Some("arithmetic replay")
-                && n.field::<i64>("bias").is_ok()
-            {
-                continue;
-            }
-            if withdrawal {
-                let excluded = match d.kind {
-                    Kind::Argument => argument_excluded(id, d),
-                    Kind::Occurrence if d.fields.contains_key("gauge") => correction_notice
-                        .excludes_current_withdrawal(&d.scope, MeasurementUse::from_reading(d)),
-                    Kind::Assessment => {
-                        let mut arguments = d.roles("argument").peekable();
-                        arguments.peek().is_some()
-                            && arguments.all(|id| {
-                                docs.get(&id).is_some_and(|doc| argument_excluded(id, doc))
-                            })
-                            && !d.inputs.iter().any(|edge| {
-                                edge.role != "dependency" && initial.contains(&edge.target)
-                            })
-                    }
-                    _ => false,
-                };
-                if excluded {
-                    excluded_uses.insert(id);
+        if has_calibration {
+            match (n.one("calibration"), correction_notice.calibration_limits()) {
+                (Ok(source), Ok(limits)) => {
+                    affected = trace_notice_impact(
+                        docs,
+                        correction_notice,
+                        &[source].into(),
+                        Some(&limits),
+                        linked_uses(&mut frontier)?,
+                        |_| Ok(BTreeSet::new()),
+                    )?;
                 }
-            }
-            // Claims and arguments can themselves be reported before any
-            // assessment or other record links them to a downstream use.
-            if !calibration
-                && initial.contains(&id)
-                && matches!(d.kind, Kind::Argument | Kind::Claim)
-                && correction_notice.in_scope(&d.scope)
-                && !excluded_uses.contains(&id)
-            {
-                direct.insert(id);
-            }
-            for edge in &d.inputs {
-                if matches!(
-                    edge.role.as_str(),
-                    "source-calibration" | "recipient-calibration"
-                ) && d.kind == Kind::Claim
-                    && d.fields.get("predicate").and_then(Value::as_str)
-                        == Some(CALIBRATION_EVENT_IDENTITY)
-                {
-                    continue;
+                _ => {
+                    frontier.insert(notice);
                 }
-                if initial.contains(&edge.target)
-                    && correction.as_ref().is_some_and(|limits| limits.excludes(d))
-                {
-                    continue;
-                }
-                dependents.entry(edge.target).or_default().push(id);
             }
         }
-        let mut reached_without_impact = BTreeSet::new();
-        let mut affected = initial
-            .union(&foreign_uses)
-            .copied()
-            .collect::<BTreeSet<_>>();
-        let mut pending: Vec<_> = affected.iter().copied().collect();
-        while let Some(id) = pending.pop() {
-            let propagates = affected.contains(&id);
-            if let Some(children) = dependents.get(&id) {
-                for &child in children {
-                    // An unaffected use can still carry premises into another
-                    // argument, which evaluates them in its own context.
-                    let newly_reached = if !excluded_uses.contains(&child)
-                        && (propagates || docs[&child].kind == Kind::Argument)
-                    {
-                        affected.insert(child)
-                    } else {
-                        !affected.contains(&child) && reached_without_impact.insert(child)
-                    };
-                    if newly_reached {
-                        pending.push(child);
-                    }
-                }
-            }
+        if !targets.is_empty() {
+            let warrants = calibration_warrants::CalibrationWarrants::new(docs, correction_notice);
+            let mut linked_targets = if has_calibration {
+                BTreeSet::new()
+            } else {
+                linked_uses(&mut frontier)?
+            };
+            linked_targets.extend(attestation_uses(
+                docs,
+                correction_notice,
+                &targets,
+                selected_policy.as_ref(),
+            )?);
+            affected.extend(trace_notice_impact(
+                docs,
+                correction_notice,
+                &targets,
+                None,
+                linked_targets,
+                |id| {
+                    warrants.users(
+                        id,
+                        correction_notice,
+                        &evidence,
+                        &identities,
+                        budget,
+                        &mut frontier,
+                    )
+                },
+            )?);
         }
         Ok(Impact {
             snapshot: horizon.id()?,
             unscanned,
             notice,
-            by_kind: group_impact(docs, affected.difference(&initial).chain(&direct))?,
+            by_kind: group_impact(docs, affected.iter())?,
             needs_reassessment: BTreeMap::new(),
             outside_scope: BTreeMap::new(),
             correction_authority: None,
             frontier,
         })
     }
+}
+
+/// Warrant signatures are selected by a reverse lookup at assessment time.
+fn attestation_uses(
+    docs: &BTreeMap<Id, Document>,
+    notice: Notice<'_>,
+    targets: &BTreeSet<Id>,
+    policy: Option<&Document>,
+) -> Result<BTreeSet<Id>> {
+    let mut witnesses = BTreeMap::<Id, BTreeSet<&str>>::new();
+    for signature in targets.iter().filter_map(|id| docs.get(id)) {
+        if signature.kind != Kind::Attestation || !notice.in_scope(&signature.scope) {
+            continue;
+        }
+        let Ok(original) = signature.one("signed-original") else {
+            continue;
+        };
+        let Some(role) = signature.fields.get("role").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(source) = docs.get(&original) else {
+            continue;
+        };
+        if !matches!(
+            source.kind,
+            Kind::Assessment | Kind::Occurrence | Kind::Projection
+        ) {
+            continue;
+        }
+        let Some(key) =
+            super::correction::signer_for_role(signature, original, &source.scope, role)
+        else {
+            continue;
+        };
+        if let Some(policy) = policy {
+            let keys: BTreeMap<String, BTreeSet<crate::profile::PublicKey>> =
+                policy.field("keys")?;
+            if !keys.get(role).is_some_and(|trusted| trusted.contains(&key)) {
+                continue;
+            }
+        }
+        witnesses.entry(original).or_default().insert(role);
+    }
+    let mut uses = BTreeSet::new();
+    if witnesses.is_empty() {
+        return Ok(uses);
+    }
+    for (&id, argument) in docs {
+        if argument.kind != Kind::Argument || !notice.in_scope(&argument.scope) {
+            continue;
+        }
+        let (operand, role) = match argument.fields.get("method").and_then(Value::as_str) {
+            Some("typed-outcome") => ("outcome", Some("outcome")),
+            Some("delegated") => ("receipt", Some("assessor")),
+            Some("certified-hull") => ("projection", Some("projection")),
+            Some("reviewed-warrant") => {
+                let profile = argument.one("warrant-profile").ok();
+                if policy.is_some_and(|p| !p.roles("warrant-profile").any(|id| Some(id) == profile))
+                {
+                    continue;
+                }
+                let role = profile
+                    .and_then(|id| docs.get(&id))
+                    .and_then(|d| d.fields.get("reviewer_role")?.as_str());
+                ("review", role)
+            }
+            Some("signed-tests") => {
+                let role = match policy {
+                    Some(p) => {
+                        let Some(name) = argument.fields.get("rule").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Some(role) = p
+                            .fields
+                            .get("rules")
+                            .and_then(|r| r.get(name)?.get("role")?.as_str())
+                        else {
+                            continue;
+                        };
+                        Some(role)
+                    }
+                    None => None,
+                };
+                ("test", role)
+            }
+            _ => continue,
+        };
+        if !argument.roles(operand).any(|original| {
+            witnesses
+                .get(&original)
+                .is_some_and(|roles| role.is_none_or(|r| roles.contains(r)))
+        }) {
+            continue;
+        }
+        let measurement =
+            MeasurementUse::for_argument(argument, |id| docs.get(&id)).unwrap_or_default();
+        if notice.action() != Some("withdraw")
+            || !notice.excludes_current_withdrawal(&argument.scope, measurement)
+        {
+            uses.insert(id);
+        }
+    }
+    Ok(uses)
+}
+
+fn trace_notice_impact(
+    docs: &BTreeMap<Id, Document>,
+    notice: Notice<'_>,
+    initial: &BTreeSet<Id>,
+    calibration: Option<&CalibrationLimits<'_>>,
+    linked_uses: BTreeSet<Id>,
+    mut warrant_users: impl FnMut(Id) -> Result<BTreeSet<Id>>,
+) -> Result<BTreeSet<Id>> {
+    let withdrawal = calibration.is_none() && notice.action() == Some("withdraw");
+    let argument_excluded = |id: Id, argument: &Document| {
+        if linked_uses.contains(&id) || argument.kind != Kind::Argument {
+            return false;
+        }
+        if let Some(limits) = calibration {
+            return argument
+                .roles("calibration")
+                .any(|cal| initial.contains(&cal) && limits.excludes(argument, docs.get(&cal)));
+        }
+        withdrawal
+            && MeasurementUse::for_argument(argument, |id| docs.get(&id)).is_some_and(
+                |measurement| notice.excludes_current_withdrawal(&argument.scope, measurement),
+            )
+    };
+    let mut dependents = BTreeMap::<Id, Vec<Id>>::new();
+    let mut excluded_uses = BTreeSet::new();
+    let mut direct = BTreeSet::new();
+    for (&id, d) in docs {
+        if matches!(d.kind, Kind::Notice | Kind::Attestation | Kind::Policy) {
+            continue;
+        }
+        // A different differential bias can change scores and bounds while arithmetic replay passes.
+        if d.kind == Kind::Label
+            && d.fields.get("check").and_then(Value::as_str) == Some("arithmetic replay")
+            && calibration.is_some()
+            && notice.0.field::<i64>("bias").is_ok()
+        {
+            continue;
+        }
+        if withdrawal || calibration.is_some() {
+            let excluded = match d.kind {
+                Kind::Argument => argument_excluded(id, d),
+                Kind::Occurrence if calibration.is_some() => {
+                    d.roles("calibration").any(|id| initial.contains(&id))
+                        && calibration.is_some_and(|limits| limits.excludes(d, None))
+                }
+                Kind::Occurrence if d.fields.contains_key("gauge") => {
+                    notice.excludes_current_withdrawal(&d.scope, MeasurementUse::from_reading(d))
+                }
+                Kind::Assessment => {
+                    let mut arguments = d.roles("argument").peekable();
+                    arguments.peek().is_some()
+                        && arguments
+                            .all(|id| docs.get(&id).is_some_and(|doc| argument_excluded(id, doc)))
+                        && !d
+                            .inputs
+                            .iter()
+                            .any(|edge| edge.role != "dependency" && initial.contains(&edge.target))
+                }
+                _ => false,
+            };
+            if excluded {
+                excluded_uses.insert(id);
+            }
+        }
+        // Claims and arguments can themselves be reported before any
+        // assessment or other record links them to a downstream use.
+        if calibration.is_none()
+            && initial.contains(&id)
+            && matches!(d.kind, Kind::Argument | Kind::Claim)
+            && notice.in_scope(&d.scope)
+            && !excluded_uses.contains(&id)
+        {
+            direct.insert(id);
+        }
+        for edge in &d.inputs {
+            if matches!(
+                edge.role.as_str(),
+                "source-calibration" | "recipient-calibration"
+            ) && d.kind == Kind::Claim
+                && d.fields.get("predicate").and_then(Value::as_str)
+                    == Some(CALIBRATION_EVENT_IDENTITY)
+            {
+                continue;
+            }
+            if initial.contains(&edge.target)
+                && calibration.is_some_and(|limits| limits.excludes(d, docs.get(&edge.target)))
+            {
+                continue;
+            }
+            dependents.entry(edge.target).or_default().push(id);
+        }
+    }
+    let mut reached_without_impact = BTreeSet::new();
+    let mut affected = linked_uses;
+    affected.extend(initial);
+    let mut pending: Vec<_> = affected.iter().copied().collect();
+    while let Some(id) = pending.pop() {
+        let propagates = affected.contains(&id);
+        if propagates {
+            for argument in warrant_users(id)? {
+                if affected.insert(argument) {
+                    pending.push(argument);
+                }
+            }
+        }
+        if let Some(children) = dependents.get(&id) {
+            for &child in children {
+                // An unaffected use can still carry premises into another
+                // argument, which evaluates them in its own context.
+                let newly_reached = if !excluded_uses.contains(&child)
+                    && (propagates || docs[&child].kind == Kind::Argument)
+                {
+                    affected.insert(child)
+                } else {
+                    withdrawal && !affected.contains(&child) && reached_without_impact.insert(child)
+                };
+                if newly_reached {
+                    pending.push(child);
+                }
+            }
+        }
+    }
+    affected.retain(|id| !initial.contains(id));
+    affected.extend(direct);
+    Ok(affected)
 }
 
 fn input_report(

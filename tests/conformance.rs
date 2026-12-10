@@ -139,6 +139,49 @@ fn capabilities_identify_the_writer_used_for_each_correction_policy() -> Result<
 }
 
 #[test]
+fn projection_output_conflicts_leave_the_archive_and_destination_intact() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("archive");
+    let archive = Archive::open(&path)?;
+    let case = fixture::seed(&archive)?;
+    drop(archive);
+    let before = std::fs::read(&path)?;
+    let key = dir.path().join("seed");
+    std::fs::write(&key, fixture::fixture_key(3).to_bytes())?;
+    let target = dir.path().join("packet");
+    let project = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
+            .arg("--db")
+            .arg(&path)
+            .arg("project")
+            .arg(case.published.to_string())
+            .arg(case.receipts[0].to_string())
+            .arg(&key)
+            .arg(&target)
+            .output()
+    };
+    std::fs::write(&target, b"existing output")?;
+    assert!(!project()?.status.success());
+    assert_eq!(std::fs::read(&target)?, b"existing output");
+    assert!(std::fs::read(&path)? == before);
+    std::fs::remove_file(&target)?;
+    let output = project()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    let packet = serde_json::from_slice(&std::fs::read(target)?)?;
+    let mut recipient = Archive::memory()?;
+    assert_eq!(
+        json!(recipient.import_trusted_bundle(&packet)?),
+        report["head"]
+    );
+    Ok(())
+}
+
+#[test]
 fn projection_uses_only_the_selected_receipt_horizon() -> Result<()> {
     let archive = Archive::memory()?;
     let case = fixture::seed(&archive)?;
@@ -276,37 +319,256 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
 }
 
 #[test]
-fn stability_evidence_matches_the_measured_event_and_mode() -> Result<()> {
+fn simultaneous_bounds_respect_declared_plan_and_argument_coordinates() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let original = archive.head(case.s0)?;
+    let query = &case.queries[2];
+    let argument = archive.read(&original, query.arguments[0], "read")?;
+    let plan = archive.read(&original, argument.one("plan")?, "read")?;
+    let release = archive.read(&original, argument.one("release")?, "read")?;
+    let public = Id::blob(PUBLIC);
+    for (mode, event, argument_mode, release_limits, expected) in [
+        ("axial", 1, "axial", json!({}), Standing::Supported),
+        ("radial", 1, "axial", json!({}), Standing::Unresolved),
+        ("axial", 2, "axial", json!({}), Standing::Unresolved),
+        ("axial", 1, "radial", json!({}), Standing::Unresolved),
+        (
+            "axial",
+            1,
+            "axial",
+            json!({"mode":"axial","event":1}),
+            Standing::Supported,
+        ),
+        (
+            "axial",
+            1,
+            "axial",
+            json!({"mode":"radial"}),
+            Standing::Unresolved,
+        ),
+        (
+            "axial",
+            1,
+            "axial",
+            json!({"event":2}),
+            Standing::Unresolved,
+        ),
+    ] {
+        let mut plan = plan.clone();
+        plan.fields.insert("mode".into(), json!(mode));
+        plan.fields.insert("event".into(), json!(event));
+        let plan_id = archive.document(&plan, public)?;
+        let mut release = release.clone();
+        release
+            .fields
+            .extend(release_limits.as_object().unwrap().clone());
+        release
+            .inputs
+            .iter_mut()
+            .find(|l| l.role == "plan")
+            .unwrap()
+            .target = plan_id;
+        let release_id = archive.document(&release, public)?;
+        let mut measured = argument.clone();
+        measured.fields.insert("mode".into(), json!(argument_mode));
+        for link in &mut measured.inputs {
+            match link.role.as_str() {
+                "plan" => link.target = plan_id,
+                "release" => link.target = release_id,
+                _ => {}
+            }
+        }
+        let query = Query {
+            arguments: archive.document(&measured, public)?.into(),
+            ..query.clone()
+        };
+        let snapshot = archive.snapshot("registered context", [case.s0].into())?;
+        let receipt = evaluation::assess(&archive, &snapshot, &query)?;
+        assert_eq!(receipt.result, Some(expected));
+        assert_eq!(
+            receipt.branches.is_empty(),
+            expected == Standing::Unresolved
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn wide_measurement_intervals_round_trip_through_exchange_and_replay() -> Result<()> {
+    let db = Archive::memory()?;
+    let case = fixture::seed(&db)?;
+    let original = db.head(case.s0)?;
+    let query = &case.queries[2];
+    let mut argument = db.read(&original, query.arguments[0], "read")?;
+    let mut guarantee = db.read(&original, argument.one("guarantee")?, "read")?;
+    let radius_mm = 1_i64 << 62;
+    guarantee.fields.insert("radius".into(), json!(radius_mm));
+    guarantee.fields.insert("unit".into(), json!("mm"));
+    let guarantee = db.document(&guarantee, Id::blob(PUBLIC))?;
+    argument
+        .inputs
+        .iter_mut()
+        .find(|edge| edge.role == "guarantee")
+        .unwrap()
+        .target = guarantee;
+    let query = Query {
+        arguments: db.document(&argument, Id::blob(PUBLIC))?.into(),
+        ..query.clone()
+    };
+    let evidence = db.snapshot_id("large error guarantee", [case.s0].into())?;
+    let (id, receipt) = db.assess_and_deposit(evidence, &query)?;
+    let radius = i128::from(radius_mm) * 1000;
+    assert_eq!(receipt.result, Some(Standing::Unresolved));
+    assert_eq!(
+        json!(receipt.branches[0])["joint"],
+        json!([(260 - radius).to_string(), (250 + radius).to_string()])
+    );
+    let issued = db.snapshot("wide interval receipt", [evidence].into())?;
+    let mut receiver = Archive::memory()?;
+    let head = receiver.import_trusted_bundle(&db.export(&issued, "read")?)?;
+    assert!(
+        receiver
+            .replay_assessment(&receiver.head(head)?, id)?
+            .matches
+    );
+    Ok(())
+}
+
+#[test]
+fn measurement_question_renders_the_evaluated_predicate() -> Result<()> {
+    let db = Archive::memory()?;
+    let question = put(
+        &db,
+        Kind::Question,
+        "displacement",
+        "study",
+        json!({}),
+        vec![],
+    )?;
+    let cases = [
+        ("above", "The displacement exceeds 200 µm"),
+        (
+            "within",
+            "The displacement lies within [210, 300] µm, inclusive",
+        ),
+        ("score-above", "The scoring hull lies entirely above 200 µm"),
+        (
+            "score-within",
+            "The scoring hull lies within [210, 300] µm, inclusive",
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (predicate, wording) in cases {
+        let fields = json!({"unit":"um","predicate":predicate,"threshold":200,"band":[210,300],
+                            "mode":"axial","event":7,"statement":"The displacement is zero."});
+        let id = put(
+            &db,
+            Kind::Claim,
+            "displacement",
+            "study",
+            fields,
+            vec![link("question", question)],
+        )?;
+        expected.push((id, format!("{wording} in axial mode at event 7.")));
+    }
+    let view = db.question_view(
+        &db.snapshot("measurement claims", Default::default())?,
+        question,
+        1000,
+    )?;
+    for (id, wording) in expected {
+        let record = view.records.iter().find(|record| record.id == id).unwrap();
+        assert_eq!(record.text.as_deref(), Some(wording.as_str()));
+    }
+    Ok(())
+}
+
+#[test]
+fn measurement_claims_bind_only_the_rules_they_name() -> Result<()> {
+    let db = Archive::memory()?;
+    let study = fixture::seed(&db)?;
+    let source = db.head(study.s0)?;
+    for (index, unused) in [(2, "band"), (3, "threshold")] {
+        let query = &study.queries[index];
+        let mut claim = db.read(&source, query.target, "read")?;
+        claim.fields.remove(unused);
+        let target = db.document(&claim, Id::blob(PUBLIC))?;
+        let mut argument = db.read(&source, query.arguments[0], "read")?;
+        argument
+            .inputs
+            .iter_mut()
+            .find(|edge| edge.role == "claim")
+            .unwrap()
+            .target = target;
+        let arg = db.document(&argument, Id::blob(PUBLIC))?;
+        let head = db.snapshot("single rule", [study.s0].into())?;
+        let assessment = evaluation::assess(
+            &db,
+            &head,
+            &Query {
+                target,
+                arguments: arg.into(),
+                ..query.clone()
+            },
+        )?;
+        assert_eq!(assessment.result, Some(Standing::Supported));
+    }
+    Ok(())
+}
+
+#[test]
+fn stability_and_error_guarantees_match_the_measured_event_and_mode() -> Result<()> {
     let db = Archive::memory()?;
     let case = fixture::seed(&db)?;
     let source = db.head(case.s0)?;
     let query = &case.queries[2];
     let argument = db.read(&source, query.arguments[0], "read")?;
-    let original = db.read(&source, argument.one("stability")?, "read")?;
-    for (fields, warranted) in [
-        (json!({"stable":true}), true),
-        (json!({"stable":true,"event":1,"mode":"axial"}), true),
-        (json!({"stable":true,"event":1,"mode":"radial"}), false),
-        (json!({"stable":true,"event":2,"mode":"axial"}), false),
-        (json!({"stable":true,"event":"1"}), false),
-        (json!({"stable":true,"mode":null}), false),
-        (json!({"stable":false,"event":1,"mode":"axial"}), false),
+    for (role, fields, warranted) in [
+        ("stability", json!({"stable":true}), true),
+        (
+            "stability",
+            json!({"stable":true,"event":1,"mode":"axial"}),
+            true,
+        ),
+        (
+            "stability",
+            json!({"stable":true,"event":1,"mode":"radial"}),
+            false,
+        ),
+        (
+            "stability",
+            json!({"stable":true,"event":2,"mode":"axial"}),
+            false,
+        ),
+        ("stability", json!({"stable":true,"event":"1"}), false),
+        ("stability", json!({"stable":true,"mode":null}), false),
+        (
+            "stability",
+            json!({"stable":false,"event":1,"mode":"axial"}),
+            false,
+        ),
+        ("guarantee", json!({"event":1,"mode":"axial"}), true),
+        ("guarantee", json!({"event":7}), false),
+        ("guarantee", json!({"mode":"radial"}), false),
     ] {
-        let mut stability = original.clone();
-        stability.fields = serde_json::from_value(fields.clone())?;
-        let record = db.document(&stability, Id::blob(PUBLIC))?;
+        let mut premise = db.read(&source, argument.one(role)?, "read")?;
+        premise.fields.extend(serde_json::from_value::<
+            std::collections::BTreeMap<String, serde_json::Value>,
+        >(fields.clone())?);
+        let record = db.document(&premise, Id::blob(PUBLIC))?;
         let mut measured = argument.clone();
         measured
             .inputs
             .iter_mut()
-            .find(|edge| edge.role == "stability")
+            .find(|edge| edge.role == role)
             .unwrap()
             .target = record;
         let q = Query {
             arguments: db.document(&measured, Id::blob(PUBLIC))?.into(),
             ..query.clone()
         };
-        let head = db.snapshot("stability observation", [case.s0].into())?;
+        let head = db.snapshot("scoped measurement premise", [case.s0].into())?;
         let (id, r) = db.assess_and_deposit(head.id()?, &q)?;
         let issued = db.snapshot("assessed observation", [head.id()?].into())?;
         let mut peer = Archive::memory()?;
@@ -391,7 +653,7 @@ fn signed_hulls_preserve_the_measurement_context_through_reprojection() -> Resul
 }
 
 #[test]
-fn certified_hulls_require_both_coordinates_on_the_projection_and_claim() -> Result<()> {
+fn certified_hulls_require_matching_coordinates_and_disclosed_rules() -> Result<()> {
     let archive = Archive::memory()?;
     let make = |kind, fields, edges| put(&archive, kind, "gauge", "run", fields, edges);
     let policy = fixture::policy(&archive)?;
@@ -426,6 +688,11 @@ fn certified_hulls_require_both_coordinates_on_the_projection_and_claim() -> Res
             coordinates.clone(),
             json!({"event":1,"mode":1}),
             "measurement mode",
+        ),
+        (
+            coordinates.clone(),
+            json!({"event":1,"mode":"axial","band":[0,1]}),
+            "scoring rule mismatch",
         ),
     ] {
         let hull = make(
@@ -983,6 +1250,7 @@ fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()>
         ("endpoint-change", 200, None, true, Standing::Refuted),
         ("peak-to-peak", 1000, None, true, Standing::Refuted),
         ("peak-to-peak", 200, None, false, Standing::Refuted),
+        ("peak-to-peak", 300, None, false, Standing::Refuted),
         ("peak-to-peak", 1000, None, false, Standing::Unresolved),
         (
             "endpoint-change",
@@ -1039,11 +1307,46 @@ fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()>
             json!({}),
         )?;
         assert_eq!(r.result, Some(expected));
+        if domain == 300 {
+            assert_eq!(
+                json!(r.branches[1])["witness"],
+                json!({"basis":"declared-domain","trace":[0,301],"source_um":301,"target_um":301})
+            );
+        }
         if turning && functional == "peak-to-peak" {
             assert_eq!(json!(r.branches[1])["witness"]["target_um"], 260);
             assert_eq!(json!(r.branches[1])["witness"]["source_um"], 180);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_domain_counterexample_fits_signed_positions_even_at_the_full_grid_span() -> Result<()> {
+    let receipt = argument_case(
+        "unit-grid-map",
+        json!({"predicate":"exact-translation"}),
+        |archive| {
+            let mut profiles = Vec::new();
+            for (role, unit, function, max) in [
+                ("source-profile", "um", "peak-to-peak", u64::MAX),
+                ("target-profile", "mm", "endpoint-change", u64::MAX - 1),
+            ] {
+                let fields = json!({"unit":unit,"functional":function,"max_um":max,
+                    "step_um":1,"reference_frame":"bench axis"});
+                let id = put(archive, Kind::Profile, "subject", "scope", fields, vec![])?;
+                profiles.push(link(role, id));
+            }
+            Ok(profiles)
+        },
+        json!({}),
+    )?;
+    assert_eq!(receipt.result, Some(Standing::Refuted));
+    assert_eq!(
+        json!(receipt.branches[1])["witness"],
+        json!({"basis":"declared-domain","trace":[i64::MIN,i64::MAX],
+            "source_um":u64::MAX,"target_um":u64::MAX})
+    );
     Ok(())
 }
 
@@ -1214,6 +1517,81 @@ fn finite_set_proofs_bind_the_displayed_claim_and_the_kernel_conclusion() -> Res
 }
 
 #[test]
+fn a_survey_count_depends_on_the_possible_identities() -> Result<()> {
+    let db = Archive::memory()?;
+    let policy = fixture::policy(&db)?;
+    let question = put(
+        &db,
+        Kind::Question,
+        "roster",
+        "ballot",
+        json!({"title":"How many respondents are identified?"}),
+        vec![],
+    )?;
+    let mut forms = Vec::new();
+    for (sheet, respondent) in ["A", "A", "B", ""].into_iter().enumerate() {
+        forms.push(link(
+            "response",
+            put(
+                &db,
+                Kind::Occurrence,
+                "roster",
+                "ballot",
+                json!({"population":"roster","respondent":respondent,"sheet":sheet}),
+                vec![],
+            )?,
+        ));
+    }
+    for (n, count, bound, expected) in [
+        (3, 2, true, Standing::Supported),
+        (3, 1, true, Standing::Refuted),
+        (4, 3, true, Standing::Unresolved),
+        (4, 1, true, Standing::Refuted),
+        (4, 4, true, Standing::Refuted),
+        (4, 1, false, Standing::Refuted),
+        (4, 4, false, Standing::Unresolved),
+    ] {
+        let mut inputs = forms[..n].to_vec();
+        let target = put(
+            &db,
+            Kind::Claim,
+            "roster",
+            "ballot",
+            json!({"predicate":"sample-reports","count":count,"proposition":"Forty people responded."}),
+            [link("question", question)]
+                .into_iter()
+                .chain(bound.then_some(inputs.clone()).into_iter().flatten())
+                .collect(),
+        )?;
+        inputs.push(link("claim", target));
+        let arg = put(
+            &db,
+            Kind::Argument,
+            "roster",
+            "ballot",
+            json!({"method":"sample-description"}),
+            inputs,
+        )?;
+        let head = db.snapshot("forms", Default::default())?;
+        let q = serde_json::from_value(
+            json!({"target":target,"arguments":[arg],"policy":policy,"budget":1000}),
+        )?;
+        assert_eq!(evaluation::assess(&db, &head, &q)?.result, Some(expected));
+        let view = db.question_view(&head, question, 1000)?;
+        let reviewed = view.records.iter().find(|r| r.id == target).unwrap();
+        assert_eq!(
+            reviewed.text.as_deref(),
+            Some(format!("The sample reports {count} distinct respondents.").as_str())
+        );
+        assert_eq!(
+            reviewed.authored_text.as_deref(),
+            Some("Forty people responded.")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn anonymous_forms_remain_observations_without_an_exact_unit_count() -> Result<()> {
     for (identities, known, missing) in [
         ([json!(""), json!("")], 0, 2),
@@ -1333,12 +1711,31 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
     let derived_b = copy("later edition B", open_b)?;
     let cousin_parent = copy("another copy of p9", original)?;
     let cousin = copy("a later copy", cousin_parent)?;
+    let occurrence = record(
+        Kind::Occurrence,
+        "a catalogued physical manuscript",
+        vec![link("manuscript", original)],
+    )?;
+    let through_occurrence = copy("transcription of the physical manuscript", occurrence)?;
+    let annotated = record(
+        Kind::Derivation,
+        "annotated copy of p9",
+        ["folio 4", "folio 7"]
+            .map(|folio| profile::Link {
+                qualifier: folio.into(),
+                ..link("manuscript", original)
+            })
+            .into(),
+    )?;
+    let annotated_copy = copy("edition of the annotated copy", annotated)?;
     let ambiguous = record(
         Kind::Derivation,
         "mixed copy",
         vec![link("manuscript", p14), link("manuscript", p7)],
     )?;
     let uncertain = copy("copy with an ambiguous earlier exemplar", ambiguous)?;
+    let missing = record(Kind::Derivation, "no earlier exemplar recorded", vec![])?;
+    let from_missing = copy("identified copy of that manuscript", missing)?;
     // Bibliographic citations do not establish textual descent.
     let cites = record(
         Kind::Derivation,
@@ -1351,7 +1748,14 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
         (p3, p7, Standing::Refuted),
         (p14, p6, Standing::Refuted),
         (p3, cousin, Standing::Refuted),
+        (p3, through_occurrence, Standing::Refuted),
+        (p14, through_occurrence, Standing::Unresolved),
+        (p7, annotated, Standing::Refuted),
+        (p7, annotated_copy, Standing::Refuted),
         (p3, uncertain, Standing::Unresolved),
+        (ambiguous, uncertain, Standing::Refuted),
+        (missing, from_missing, Standing::Refuted),
+        (missing, p14, Standing::Unresolved),
         (p3, p14, Standing::Unresolved),
         (open_a, open_b, Standing::Unresolved),
         (derived_a, derived_b, Standing::Unresolved),
@@ -1603,10 +2007,21 @@ fn suite_charges_each_previous_receipt_to_its_step_and_read_budgets() -> Result<
     let dir = tempdir()?;
     let archive = Archive::memory()?;
     let seed = fixture::seed(&archive)?;
-    let head = archive.head(seed.published)?;
+    let original = archive.head(seed.published)?;
+    let alternate = Query {
+        budget: seed.queries[2].budget + 1,
+        ..seed.queries[2].clone()
+    };
+    let other = evaluation::deposit_receipt(
+        &archive,
+        &original,
+        &alternate,
+        &evaluation::assess(&archive, &original, &alternate)?,
+    )?;
+    let head = archive.snapshot("two comparison receipts", [seed.published].into())?;
     let prior = seed.receipts[2];
     let mut query = seed.queries[2].clone();
-    query.previous_receipts = vec![prior, prior];
+    query.previous_receipts = vec![prior, other];
     let scan_bytes = head
         .objects
         .iter()
@@ -1615,7 +2030,11 @@ fn suite_charges_each_previous_receipt_to_its_step_and_read_budgets() -> Result<
             Ok(sum + archive.resolve(&head, id, "read")?.len())
         })?;
     let prior_bytes = archive.resolve(&head, prior, "read")?.len();
-    let full_bytes = scan_bytes + PUBLIC.len() + profile::PROFILE.len() + 2 * prior_bytes;
+    let full_bytes = scan_bytes
+        + PUBLIC.len()
+        + profile::PROFILE.len()
+        + prior_bytes
+        + archive.resolve(&head, other, "read")?.len();
     let steps = query.budget * (1 + query.arguments.len()) + query.previous_receipts.len();
     naome_protocol::conformance::save_json(
         &dir.path().join("packet.json"),
@@ -3172,6 +3591,96 @@ fn raw_comparisons_respect_claim_operands_and_instrument_identity() -> Result<()
         )?;
         let head = db.snapshot("readings", Default::default())?;
         assert_eq!(evaluation::assess(&db, &head, &q)?.result, Some(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn single_rule_hulls_preserve_only_the_registered_score_at_the_recipient() -> Result<()> {
+    for (field, rule, value) in [
+        ("threshold", "above", json!(2)),
+        ("band", "within", json!([3, 4])),
+    ] {
+        let archive = Archive::memory()?;
+        let policy = fixture::policy(&archive)?;
+        let score = format!("score-{rule}");
+        let mut context = json!({"unit":"um","mode":"radial","event":7,field:value});
+        context["hull"] = json!([3, 4]);
+        let hull = put(
+            &archive,
+            Kind::Projection,
+            "instrument",
+            "run",
+            context.clone(),
+            vec![],
+        )?;
+        fixture::sign(&archive, hull, "run", "projection", 3)?;
+        context.as_object_mut().unwrap().remove("hull");
+        context["predicate"] = json!(score);
+        let claim = put(&archive, Kind::Claim, "instrument", "run", context, vec![])?;
+        let arg = put(
+            &archive,
+            Kind::Argument,
+            "instrument",
+            "run",
+            json!({"method":"certified-hull"}),
+            vec![link("claim", claim), link("projection", hull)],
+        )?;
+        let head = archive.snapshot_id("source", Default::default())?;
+        let query = serde_json::from_value(
+            json!({"target":claim,"arguments":[arg],"policy":policy,"budget":1000}),
+        )?;
+        let (receipt, _) = archive.assess_and_deposit(head, &query)?;
+        let issued = archive.snapshot("assessed", [head].into())?;
+        let disclosure = archive.project_hull(&issued, receipt, &fixture::fixture_key(3))?;
+        let custody = archive.snapshot("mapped", [issued.id()?].into())?;
+        let mapping = archive.resolve(&custody, disclosure.private_mapping, "custody")?;
+        let mapping = Document::decode(&naome_protocol::wire::Record::decode(&mapping)?)?;
+        assert_eq!(mapping.fields["preserves"], json!([score]));
+        assert_eq!(
+            archive.read(&custody, disclosure.private_mapping, "custody")?,
+            mapping
+        );
+        assert_eq!(
+            archive.read_head(custody.id()?, disclosure.private_mapping, "custody")?,
+            mapping
+        );
+        assert!(
+            archive
+                .read(&custody, disclosure.private_mapping, "read")
+                .is_err()
+        );
+        archive.withdraw(Id::blob(br#"{"purposes":["custody"],"version":1}"#))?;
+        let denied = archive
+            .project_hull(&issued, receipt, &fixture::fixture_key(3))
+            .err()
+            .expect("withdrawn mapping access must reject a projection");
+        assert_eq!(
+            denied.downcast_ref(),
+            Some(&naome_protocol::store::ArchiveError::ProjectionMappingAccessWithdrawn)
+        );
+        let mut recipient = Archive::memory()?;
+        let received = recipient.import_trusted_bundle(&disclosure.packet)?;
+        let view = recipient.head(received)?;
+        let [scoring, physical] = disclosure.queries.as_slice() else {
+            panic!("expected two queries")
+        };
+        for (q, predicate) in [(scoring, score.as_str()), (physical, rule)] {
+            let claim = recipient.read(&view, q.target, "read")?;
+            assert_eq!(
+                claim.fields,
+                serde_json::from_value(json!({
+                    "predicate":predicate,"unit":"um","event":7,"mode":"radial",field:value
+                }))?
+            );
+            let (id, result) = recipient.assess_and_deposit(received, q)?;
+            assert!(result.horizon_complete && recipient.replay_local_assessment(id)?.matches);
+            assert_eq!(json!(result.branches[0])["score"], "pass");
+            assert_eq!(
+                result.result,
+                (predicate == rule).then_some(Standing::Unresolved)
+            );
+        }
     }
     Ok(())
 }

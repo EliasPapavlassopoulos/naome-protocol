@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MeasurementUse<'a> {
     mode: Option<&'a str>,
     event: Option<i64>,
@@ -26,10 +26,40 @@ impl<'a> MeasurementUse<'a> {
             .get("predicate")
             .and_then(serde_json::Value::as_str)
         {
-            Some("above" | "within" | "score-above" | "score-within" | "raw-change-above") => {
-                Self::from_reading(claim)
-            }
+            Some(
+                "above" | "within" | "score-above" | "score-within" | "raw-change-above"
+                | "training-target",
+            ) => Self::from_reading(claim),
             _ => Self::default(),
+        }
+    }
+
+    pub(crate) fn calibration_use(
+        document: &'a Document,
+        calibration: Option<&'a Document>,
+    ) -> Self {
+        let mut coordinates = Self::from_reading(document);
+        // The simultaneous-bounds warrant takes its mode from the certificate.
+        if document.kind == Kind::Argument
+            && document
+                .fields
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                == Some("simultaneous-bounds")
+        {
+            coordinates.mode = calibration.and_then(|doc| doc.fields.get("mode")?.as_str());
+        }
+        coordinates
+    }
+
+    pub(crate) fn coordinate_input(argument: &Document) -> Option<Id> {
+        match argument.fields.get("method")?.as_str()? {
+            "recorded-difference" => argument.one("reading").ok(),
+            "simultaneous-bounds" => argument.roles("reading").next(),
+            "certified-hull" => argument.one("projection").ok(),
+            "typed-outcome" => argument.one("outcome").ok(),
+            "delegated" => argument.one("claim").ok(),
+            _ => None,
         }
     }
 
@@ -37,28 +67,17 @@ impl<'a> MeasurementUse<'a> {
         argument: &Document,
         lookup: impl FnOnce(Id) -> Option<&'a Document>,
     ) -> Option<Self> {
-        let role = match argument.fields.get("method")?.as_str()? {
-            "recorded-difference" | "simultaneous-bounds" => "reading",
-            "certified-hull" => "projection",
-            // Forwarding binds the same claim. A restriction on the original
-            // reading alone does not establish the scope of a new use.
-            "delegated" => {
-                return argument
-                    .one("claim")
-                    .ok()
-                    .and_then(lookup)
-                    .map(Self::from_claim);
+        let input = Self::coordinate_input(argument).and_then(lookup)?;
+        // Forwarding binds the same claim. A restriction on the original
+        // reading alone does not establish the scope of a new use.
+        match (argument.fields.get("method")?.as_str()?, input.kind) {
+            ("delegated", Kind::Claim) => Some(Self::from_claim(input)),
+            ("certified-hull", Kind::Projection)
+            | ("recorded-difference" | "simultaneous-bounds" | "typed-outcome", Kind::Occurrence) => {
+                Some(Self::from_reading(input))
             }
-            _ => return None,
-        };
-        Some(
-            argument
-                .roles(role)
-                .next()
-                .and_then(lookup)
-                .map(Self::from_reading)
-                .unwrap_or_default(),
-        )
+            _ => None,
+        }
     }
 
     pub(super) fn measured(mode: &'a str, event: i64) -> Self {
@@ -66,6 +85,18 @@ impl<'a> MeasurementUse<'a> {
             mode: Some(mode),
             event: Some(event),
         }
+    }
+
+    pub(crate) fn matches_declared_coordinates(self, record: &Document) -> bool {
+        record.fields.get("mode").is_none_or(|value| {
+            value
+                .as_str()
+                .is_some_and(|mode| !mode.trim().is_empty() && self.mode == Some(mode))
+        }) && record.fields.get("event").is_none_or(|value| {
+            value
+                .as_i64()
+                .is_some_and(|event| self.event == Some(event))
+        })
     }
 
     pub(crate) fn complete(self) -> bool {
@@ -97,6 +128,10 @@ pub(crate) enum WithdrawalApplicability {
 pub(crate) struct Notice<'a>(pub(crate) &'a Document);
 
 impl<'a> Notice<'a> {
+    pub(crate) fn action(self) -> Option<&'a str> {
+        self.0.fields.get("action")?.as_str()
+    }
+
     pub(crate) fn in_scope(self, scope: &str) -> bool {
         self.0.scope == scope
     }
@@ -172,6 +207,15 @@ impl<'a> Notice<'a> {
         )
     }
 
+    pub(crate) fn blocks_use(self, scope: &str, measurement: MeasurementUse<'_>) -> bool {
+        self.in_scope(scope)
+            && match self.action() {
+                Some("withdraw") => !self.excludes_current_withdrawal(scope, measurement),
+                Some("challenge" | "replace") => true,
+                _ => false,
+            }
+    }
+
     pub(crate) fn calibration_applies(
         self,
         scope: &str,
@@ -180,13 +224,11 @@ impl<'a> Notice<'a> {
         if !self.in_scope(scope) {
             return Ok(false);
         }
-        let interval = self.0.field::<[i64; 2]>("interval")?;
-        let mode = self.0.field::<String>("mode")?;
-        ensure!(
-            !mode.is_empty() && interval[0] <= interval[1],
-            "invalid calibration correction scope"
-        );
-        Ok(!measurement.outside_mode(&mode) && !measurement.outside_interval(interval))
+        let applies = !self.calibration_limits()?.excludes_measurement(measurement);
+        if applies {
+            self.0.one("calibration")?;
+        }
+        Ok(applies)
     }
 
     pub(crate) fn calibration_evidence<'b, 'm>(
@@ -237,12 +279,47 @@ impl<'a> Notice<'a> {
     }
 
     pub(crate) fn calibration_limits(self) -> Result<CalibrationLimits<'a>> {
+        let interval: [i64; 2] = self.0.field("interval")?;
+        let mode: String = self.0.field("mode")?;
+        ensure!(
+            !mode.is_empty() && interval[0] <= interval[1],
+            "invalid calibration correction scope"
+        );
         Ok(CalibrationLimits {
             notice: self,
-            mode: self.0.field("mode")?,
-            interval: self.0.field("interval")?,
+            mode,
+            interval,
         })
     }
+}
+
+/// A genuine attestation is a candidate dependency even before a recipient chooses its trusted keys.
+pub(crate) fn calibration_signer(
+    signature: &Document,
+    correction: Id,
+    scope: &str,
+) -> Option<crate::profile::PublicKey> {
+    signer_for_role(signature, correction, scope, "calibration")
+}
+
+pub(crate) fn signer_for_role(
+    signature: &Document,
+    original: Id,
+    scope: &str,
+    role: &str,
+) -> Option<crate::profile::PublicKey> {
+    use crate::profile::{RESEARCH_POLICY, verify_attestation};
+    let key = signature.subject.parse().ok()?;
+    verify_attestation(
+        signature,
+        original,
+        scope,
+        role,
+        RESEARCH_POLICY,
+        &[key].into(),
+    )
+    .ok()?;
+    Some(key)
 }
 
 /// A source notice whose target may be carried over a physical identity link.
@@ -292,15 +369,7 @@ impl<'a> LinkedCalibrationNotice<'a> {
             self.notice.withdrawal(scope, measurement)
         } else {
             match self.notice.calibration_limits() {
-                Ok(limits) if limits.mode.is_empty() || limits.interval[0] > limits.interval[1] => {
-                    Unknown(anyhow!("invalid linked calibration correction scope"))
-                }
-                Ok(limits)
-                    if measurement.outside_mode(&limits.mode)
-                        || measurement.outside_interval(limits.interval) =>
-                {
-                    Excluded
-                }
+                Ok(limits) if limits.excludes_measurement(measurement) => Excluded,
                 Ok(_) => Applies,
                 Err(error) => Unknown(error),
             }
@@ -341,15 +410,17 @@ pub(crate) struct CalibrationLimits<'a> {
 }
 
 impl CalibrationLimits<'_> {
-    pub(crate) fn excludes(&self, document: &Document) -> bool {
-        let measurement = MeasurementUse::from_reading(document);
+    pub(crate) fn excludes_measurement(&self, measurement: MeasurementUse<'_>) -> bool {
+        measurement.outside_mode(&self.mode) || measurement.outside_interval(self.interval)
+    }
+
+    pub(crate) fn excludes(&self, document: &Document, calibration: Option<&Document>) -> bool {
         !self.notice.in_scope(&document.scope)
-            || measurement.outside_mode(&self.mode)
+            || self.excludes_measurement(MeasurementUse::calibration_use(document, calibration))
             || document
                 .fields
                 .get("mode")
                 .is_some_and(|value| !value.is_string())
-            || measurement.outside_interval(self.interval)
     }
 }
 
@@ -362,6 +433,20 @@ pub(crate) struct WithdrawalChecks {
 }
 
 impl WithdrawalChecks {
+    pub(super) fn merge(&mut self, other: Self) {
+        for (notice, premises) in other.withdrawals {
+            let checked = self.withdrawals.entry(notice).or_default();
+            for (target, excluded) in premises {
+                checked
+                    .entry(target)
+                    .and_modify(|previous| *previous &= excluded)
+                    .or_insert(excluded);
+            }
+        }
+        self.calibration_report_corrections
+            .extend(other.calibration_report_corrections);
+    }
+
     pub(super) fn record_calibration(&mut self, notice: Id, calibration: Id, applies: bool) {
         let applicability = if applies {
             WithdrawalApplicability::Applies

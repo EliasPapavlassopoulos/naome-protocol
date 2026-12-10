@@ -83,7 +83,7 @@ impl RawChange {
     }
 }
 
-fn format_micrometres(value: i64) -> String {
+fn format_micrometres(value: i128) -> String {
     let magnitude = value.unsigned_abs();
     let sign = if value < 0 { "-" } else { "" };
     format!("{sign}{}.{:03}", magnitude / 1000, magnitude % 1000)
@@ -111,8 +111,25 @@ fn source_independence<'a>(
             "wrong transcription scope"
         );
         let mut child = witness;
-        let mut parent = doc.one("manuscript")?;
+        let mut manuscript = doc;
         loop {
+            let mut parents = manuscript.roles("manuscript");
+            let Some(parent) = parents.next() else {
+                if child == witness {
+                    out.unknown("manuscript descent", "missing manuscript", &[child]);
+                }
+                break;
+            };
+            // Locators on one exemplar identify passages within the same source.
+            if parents.any(|id| id != parent) {
+                let reason = if child == witness {
+                    "ambiguous manuscript"
+                } else {
+                    "earlier exemplar is ambiguous"
+                };
+                out.unknown("manuscript descent", reason, &[child]);
+                break;
+            }
             let exemplar = source(child, parent)?;
             if !matches!(exemplar.kind, Kind::Occurrence | Kind::Derivation) {
                 out.unknown(
@@ -132,21 +149,8 @@ fn source_independence<'a>(
                 break;
             }
             owners.insert(parent, witness);
-            if exemplar.kind != Kind::Derivation {
-                break;
-            }
-            let mut parents = exemplar.roles("manuscript");
-            let Some(next) = parents.next() else { break };
-            if parents.next().is_some() {
-                out.unknown(
-                    "manuscript descent",
-                    "earlier exemplar is ambiguous",
-                    &[parent],
-                );
-                break;
-            }
             child = parent;
-            parent = next;
+            manuscript = exemplar;
         }
     }
     ensure!(witnesses.len() >= 2, "need more witnesses");
@@ -169,6 +173,16 @@ fn source_independence<'a>(
         );
         Ok(Standing::Unresolved)
     }
+}
+
+pub(super) fn display_sample_count(claim: &Document) -> Option<String> {
+    if claim.kind != Kind::Claim || claim.fields.get("predicate")?.as_str()? != "sample-reports" {
+        return None;
+    }
+    Some(claim.field::<u64>("count").map_or_else(
+        |_| "Unrecognized respondent count proposition".into(),
+        |count| format!("The sample reports {count} distinct respondents."),
+    ))
 }
 
 pub(super) fn evaluate<'a>(
@@ -280,14 +294,21 @@ pub(super) fn evaluate<'a>(
                     "unidentified_responses":unidentified.len()}),
                 ));
             }
-            if pred == "sample-reports" && !unidentified.is_empty() {
-                Standing::Unresolved
-            } else if pred == "sample-reports" {
-                ensure!(
-                    c.field::<usize>("count")? == units.len(),
-                    "claimed sample count disagrees"
-                );
-                Standing::Supported
+            if pred == "sample-reports" {
+                let count = c.field::<u64>("count")?;
+                let known = units.len() as u64;
+                let possible = known..=known + unidentified.len() as u64;
+                if count < known
+                    || (!possible.contains(&count) && c.roles("response").next().is_some())
+                {
+                    // Identified respondents establish a lower bound. Only a bound sample establishes an upper bound.
+                    Standing::Refuted
+                } else if unidentified.is_empty() {
+                    ensure!(count == known, "claimed sample count disagrees");
+                    Standing::Supported
+                } else {
+                    Standing::Unresolved
+                }
             } else {
                 if rider_only {
                     out.open_named("non-rider-coverage", &[], "missing non-rider coverage");
@@ -340,37 +361,59 @@ pub(super) fn evaluate<'a>(
                     "trace scope mismatch"
                 );
                 let trace: Vec<i64> = d.field("positions_um")?;
-                let eval = |f: &str| -> Result<i64> {
-                    match f {
+                let eval = |f: &str| -> Result<i128> {
+                    let (end, start) = match f {
                         "endpoint-change" => trace
                             .last()
                             .zip(trace.first())
-                            .and_then(|(l, h)| l.checked_sub(*h))
-                            .context("invalid endpoint change"),
+                            .context("invalid endpoint change")?,
                         "peak-to-peak" => trace
                             .iter()
                             .max()
                             .zip(trace.iter().min())
-                            .and_then(|(h, l)| h.checked_sub(*l))
-                            .context("invalid excursion"),
+                            .context("invalid excursion")?,
                         _ => bail!("unrecognised quantity definition"),
-                    }
+                    };
+                    Ok(i128::from(*end) - i128::from(*start))
                 };
-                let x = eval(&uf)?;
+                let x = u64::try_from(eval(&uf)?).context("trace outside source domain")?;
                 let y = eval(&mf)?;
-                ensure!(x >= 0 && x as u64 <= ud, "trace outside source domain");
+                ensure!(x <= ud, "trace outside source domain");
+                let within_target_grid = (0..=i128::from(md)).contains(&y);
                 cases.push(json!({
                     "source_um": x,
                     "target_mm": format_micrometres(y),
-                    "within_target_grid": y >= 0 && y as u64 <= md,
+                    "within_target_grid": within_target_grid,
                 }));
-                if x != y || (uf != mf && (y < 0 || y as u64 > md)) {
-                    counter = Some(json!({"trace":trace,"source_um":x,"target_um":y}));
+                if i128::from(x) != y || (uf != mf && !within_target_grid) {
+                    // Below i64::MIN the research profile needs a decimal string for an exact integer.
+                    let target = if y < i128::from(i64::MIN) {
+                        json!(y.to_string())
+                    } else {
+                        json!(y)
+                    };
+                    counter = Some(json!({"trace":trace,"source_um":x,"target_um":target}));
                 }
             }
             out.branches.push(super::ReceiptBranch::Diagnostic(
                 json!({"reference_cases":cases}),
             ));
+            if counter.is_none()
+                && md < ud
+                && matches!(
+                    (uf.as_str(), mf.as_str()),
+                    ("endpoint-change", "peak-to-peak") | ("peak-to-peak", "endpoint-change")
+                )
+            {
+                // Both definitions return the rise on an increasing two-position trace.
+                // Shift its origin when the rise is larger than a signed position can hold.
+                let rise = md + 1;
+                let end = i128::from(rise).min(i128::from(i64::MAX));
+                counter = Some(json!({
+                    "basis": "declared-domain", "trace": [end - i128::from(rise), end],
+                    "source_um": rise, "target_um": rise
+                }));
+            }
             if let Some(w) = counter {
                 out.branches.push(super::ReceiptBranch::Diagnostic(
                     json!({"mapping":"counterexample","witness":w}),
@@ -426,7 +469,7 @@ mod tests {
             (1000, "1.000"),
             (i64::MAX, "9223372036854775.807"),
         ] {
-            assert_eq!(format_micrometres(value), expected);
+            assert_eq!(format_micrometres(i128::from(value)), expected);
         }
     }
 }

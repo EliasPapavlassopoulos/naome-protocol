@@ -55,10 +55,10 @@ pub(super) fn path(
             "invalid path interval"
         );
         let n = rows.partition_point(|(k, _)| k.as_str() <= key);
-        ensure!(n > 0, "key outside proven path");
+        ensure!(n > 0, crate::store::NotVisible("key outside proven path"));
         let (first, value) = &rows[n - 1];
         if leaf {
-            ensure!(first == key, "missing proven key");
+            ensure!(first == key, crate::store::NotVisible("missing proven key"));
             return Ok(*value);
         }
         low = Some(first.clone());
@@ -271,7 +271,12 @@ impl Archive {
         Ok(requested.to_vec())
     }
 
-    pub(in crate::store) fn point_bytes(&self, head: Id, id: Id, purpose: &str) -> Result<Vec<u8>> {
+    pub(in crate::store) fn point_member(
+        &self,
+        head: Id,
+        id: Id,
+        purpose: &str,
+    ) -> Result<(Vec<u8>, Id)> {
         if let Some(proved) = self.point_access(head, id)?
             && !self
                 .db
@@ -287,10 +292,8 @@ impl Archive {
                 .context("unavailable point member")?;
             ensure!(access == proved, "point access changed");
             self.check_access(access, |p| allows(p, purpose))?;
-            return Ok(bytes);
+            return Ok((bytes, access));
         }
-        Ok(self
-            .resolve_member(&self.active_manifest(head)?, id, purpose, purpose == "read")?
-            .0)
+        self.resolve_member(&self.active_manifest(head)?, id, purpose, purpose == "read")
     }
 }

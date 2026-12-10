@@ -145,8 +145,8 @@ impl Archive {
                 write_passages(&tx, entry, &passages)?;
                 if limited {
                     tx.execute(
-                        "UPDATE rep_search_entries SET coverage=1
-                         WHERE object=? AND section=0 AND coverage IS NOT NULL",
+                        "UPDATE rep_search_entries SET has_omissions=1
+                         WHERE object=? AND section=0 AND has_omissions IS NOT NULL",
                         [&object],
                     )?;
                     tx.execute(
@@ -215,7 +215,7 @@ fn cached_record(
 ) -> Result<Option<Record>> {
     let key = id.to_string();
     let limited: Option<bool> = db.query_row(
-        "SELECT coverage FROM rep_search_entries WHERE object=? AND section=0 AND coverage IS NOT NULL",
+        "SELECT has_omissions FROM rep_search_entries WHERE object=? AND section=0 AND has_omissions IS NOT NULL",
         [&key], |row| row.get(0),
     ).optional()?;
     let Some(limited) = limited else {
@@ -404,7 +404,7 @@ fn write_sections(
     }
     if record.cacheable {
         db.execute(
-            "UPDATE rep_search_entries SET coverage=? WHERE object=? AND section=0",
+            "UPDATE rep_search_entries SET has_omissions=? WHERE object=? AND section=0",
             params![record.limited, id],
         )?;
     }

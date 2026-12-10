@@ -184,6 +184,153 @@ fn reassessment_distinguishes_missing_freshness_by_authority() -> Result<()> {
 }
 
 #[test]
+fn fresh_inventory_requires_a_surviving_attestation_and_occurrence() -> Result<()> {
+    let archive = Archive::memory()?;
+    let seed = fixture::seed(&archive)?;
+    let mut query = seed.queries[2].clone();
+    let key = |n| hex::encode(fixture::fixture_key(n).verifying_key().to_bytes());
+    let mut policy = archive.read(&archive.head(seed.s0)?, query.policy, "read")?;
+    policy.fields.get_mut("keys").unwrap()["notice"] = json!([key(9)]);
+    policy.fields.get_mut("keys").unwrap()["horizon"] = json!([key(5), key(6)]);
+    query.policy = archive.document(&policy, Id::blob(PUBLIC))?;
+    query.current_at = Some(100);
+    let scope = "notice-horizon";
+    let witness = |time| -> Result<Id> {
+        let west = archive.snapshot("West", Default::default())?;
+        fixture::put(
+            &archive,
+            Kind::Occurrence,
+            "West",
+            scope,
+            json!({"time":time}),
+            vec![link("inventory", archive.deposit_manifest(&west)?)],
+        )
+    };
+    let retire = |id| -> Result<(Id, Id)> {
+        let notice = fixture::put(
+            &archive,
+            Kind::Notice,
+            "West",
+            scope,
+            json!({"action":"withdraw","reason":"Authority corrected its inventory"}),
+            vec![link("target", id)],
+        )?;
+        let signature = fixture::sign(&archive, notice, scope, "notice", 9)?;
+        Ok((notice, signature))
+    };
+    let first = witness(98)?;
+    let sig = fixture::sign(&archive, first, scope, "horizon", 5)?;
+    let alternative = fixture::sign(&archive, first, scope, "horizon", 6)?;
+    let (signature_withdrawal, _) = retire(sig)?;
+    let head = archive.snapshot_id("surviving attestation", Default::default())?;
+    let (historical, receipt) = archive.assess_and_deposit(head, &query)?;
+    assert!(receipt.horizon_complete);
+    assert!(
+        receipt.checks.iter().any(|check| {
+            check.test == "notice freshness" && check.inputs.contains(&alternative)
+        })
+    );
+    let (withdrawal, notice_signature) = retire(first)?;
+    let head = archive.snapshot_id("inventory withdrawn", [head].into())?;
+    let mut required = query.clone();
+    required.required_notices = vec![withdrawal];
+    for query in [&query, &required] {
+        let (id, receipt) = archive.assess_and_deposit(head, query)?;
+        assert!(!receipt.horizon_complete);
+        assert!(receipt.applicable_notices.contains(&withdrawal));
+        assert!(
+            [first, withdrawal, notice_signature]
+                .into_iter()
+                .all(|id| receipt.dependencies.contains(&id))
+        );
+        assert!(receipt.open_tasks.keys().any(|task| {
+            task.code == "notice-freshness" && task.authority.as_deref() == Some("West")
+        }));
+        assert!(
+            !receipt
+                .obligations()
+                .contains("required notice applicability unknown")
+        );
+        assert!(archive.replay_local_assessment(id)?.matches);
+    }
+    fixture::sign(&archive, witness(99)?, scope, "horizon", 5)?;
+    let head = archive.snapshot_id("inventory reissued", [head].into())?;
+    assert!(archive.assess_and_deposit(head, &query)?.1.horizon_complete);
+    assert!(archive.replay_local_assessment(historical)?.matches);
+    let manifest = archive.read_head(head, first, "read")?.one("inventory")?;
+    let (manifest_withdrawal, _) = retire(manifest)?;
+    required.required_notices = vec![withdrawal, signature_withdrawal, manifest_withdrawal];
+    let enclosed = archive.snapshot("reissued with required notices", [head].into())?;
+    let mut peer = Archive::memory()?;
+    peer.import_trusted_bundle(&archive.export(&enclosed, "read")?)?;
+    let (id, receipt) = peer.assess_and_deposit(enclosed.id()?, &required)?;
+    assert!(receipt.horizon_complete);
+    assert_eq!(receipt.result, Some(Standing::Supported));
+    assert_eq!(
+        receipt.applicable_notices,
+        required.required_notices.iter().copied().collect()
+    );
+    assert!(
+        [first, sig, manifest, notice_signature]
+            .into_iter()
+            .all(|id| receipt.dependencies.contains(&id))
+    );
+    assert!(receipt.open_tasks.is_empty());
+    assert!(peer.replay_local_assessment(id)?.matches);
+    Ok(())
+}
+
+#[test]
+fn targeted_notice_lookup_keeps_declared_edge_order() -> Result<()> {
+    let archive = Archive::memory()?;
+    let put_notice = |reason, inputs| {
+        fixture::put(
+            &archive,
+            Kind::Notice,
+            "Field study",
+            "Survey register",
+            json!({"action":"withdraw","reason":reason}),
+            inputs,
+        )
+    };
+    let relevant = [
+        Id::blob(b"first observation"),
+        Id::blob(b"second observation"),
+    ];
+    for sequence in 0_u64..32 {
+        put_notice(
+            "Unrelated reading",
+            vec![link("target", Id::blob(&sequence.to_le_bytes()))],
+        )?;
+    }
+    let notice = put_notice(
+        "Two readings on different sheets",
+        vec![
+            link("target", relevant[1]),
+            link("target", relevant[0]),
+            crate::profile::Link {
+                qualifier: "another sheet".into(),
+                ..link("target", relevant[1])
+            },
+        ],
+    )?;
+    let head = archive.snapshot("notice index", Default::default())?;
+    let index = super::ReadInventory::load(&archive, &head, false)?;
+    assert_eq!(
+        index.matching_notices(&relevant.into()).collect::<Vec<_>>(),
+        [(notice, vec![relevant[1], relevant[0], relevant[1]])]
+    );
+    assert_eq!(
+        index
+            .matching_notices(&[relevant[1]].into())
+            .collect::<Vec<_>>(),
+        [(notice, vec![relevant[1], relevant[1]])]
+    );
+    assert_eq!(index.notices.len(), 33);
+    Ok(())
+}
+
+#[test]
 fn descending_grid_trace_replays_with_its_recorded_evaluator() -> Result<()> {
     let archive = Archive::memory()?;
     let put = |kind, scope: &str, fields, links| {
@@ -205,43 +352,54 @@ fn descending_grid_trace_replays_with_its_recorded_evaluator() -> Result<()> {
         put(
             Kind::Profile,
             "audit",
-            json!({"unit": unit, "functional": functional, "max_um": 1000, "step_um": 1, "reference_frame": "bench axis"}),
+            json!({"unit": unit, "functional": functional, "max_um": u64::MAX, "step_um": 1, "reference_frame": "bench axis"}),
             vec![],
         )
     };
     let source = profile("um", "peak-to-peak")?;
     let target = profile("mm", "endpoint-change")?;
-    let trace = put(
-        Kind::Occurrence,
-        "audit",
-        json!({"positions_um": [125, 0]}),
-        vec![],
-    )?;
-    let argument = put(
-        Kind::Argument,
-        "audit",
-        json!({"method": "unit-grid-map"}),
-        vec![
-            link("claim", claim),
-            link("source-profile", source),
-            link("target-profile", target),
-            link("trace", trace),
-        ],
-    )?;
-    let head = archive.snapshot("grid", Default::default())?;
-    let query = serde_json::from_value(json!({
-        "arguments": [argument], "target": claim, "policy": policy, "budget": 1000
-    }))?;
-    let expected_mm = "-0.125";
-    let transcript = assess(&archive, &head, &query)?;
-    assert_eq!(transcript.result, Some(Standing::Refuted));
-    assert_eq!(
-        json!(transcript.branches[0])["reference_cases"][0]["target_mm"],
-        expected_mm
-    );
-    assert_eq!(json!(transcript.branches[1])["witness"]["target_um"], -125);
-    let id = super::deposit_receipt(&archive, &head, &query, &transcript)?;
-    assert!(archive.replay_local_assessment(id)?.matches);
+    for (positions, expected_mm, expected_um) in [
+        ([125, 0], "-0.125", json!(-125)),
+        (
+            [i64::MAX, i64::MIN],
+            "-18446744073709551.615",
+            json!("-18446744073709551615"),
+        ),
+    ] {
+        let trace = put(
+            Kind::Occurrence,
+            "audit",
+            json!({"positions_um": positions}),
+            vec![],
+        )?;
+        let argument = put(
+            Kind::Argument,
+            "audit",
+            json!({"method": "unit-grid-map"}),
+            vec![
+                link("claim", claim),
+                link("source-profile", source),
+                link("target-profile", target),
+                link("trace", trace),
+            ],
+        )?;
+        let head = archive.snapshot("grid", Default::default())?;
+        let query = serde_json::from_value(json!({
+            "arguments": [argument], "target": claim, "policy": policy, "budget": 1000
+        }))?;
+        let transcript = assess(&archive, &head, &query)?;
+        assert_eq!(transcript.result, Some(Standing::Refuted));
+        assert_eq!(
+            json!(transcript.branches[0])["reference_cases"][0]["target_mm"],
+            expected_mm
+        );
+        assert_eq!(
+            json!(transcript.branches[1])["witness"]["target_um"],
+            expected_um
+        );
+        let id = super::deposit_receipt(&archive, &head, &query, &transcript)?;
+        assert!(archive.replay_local_assessment(id)?.matches);
+    }
     Ok(())
 }
 

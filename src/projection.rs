@@ -3,7 +3,7 @@ use crate::{
     profile::{
         Document, Kind, PROFILE, PUBLIC, PublicKey, READ_ONLY, RESEARCH_POLICY, attest, link,
     },
-    store::{Archive, Bundle, InventoryReader, Snapshot},
+    store::{Archive, ArchiveError, Bundle, InventoryReader, ObjectAvailability, Snapshot},
     wire::Id,
 };
 use anyhow::{Result, ensure};
@@ -38,6 +38,20 @@ impl Archive {
         access: Id,
     ) -> Result<Projection> {
         let transaction = self.db.unchecked_transaction()?;
+        let disclosure = self.prepare_hull_projection(s, receipt, key, access)?;
+        transaction.commit()?;
+        Ok(disclosure)
+    }
+
+    /// Deposit the private mapping in the caller's transaction.
+    pub(crate) fn prepare_hull_projection(
+        &self,
+        s: &Snapshot,
+        receipt: Id,
+        key: &ed25519_dalek::SigningKey,
+        access: Id,
+    ) -> Result<Projection> {
+        debug_assert!(!self.db.is_autocommit());
         let (r, horizon, mut replay) = self.verified_receipt(s, receipt)?;
         let verified = replay.receipt;
         ensure!(
@@ -60,8 +74,19 @@ impl Archive {
             _ => anyhow::bail!("projection requires a measurement hull"),
         };
         let c = self.read(&horizon, original.target, "read")?;
-        let threshold: i64 = c.field("threshold")?;
-        let band: [i64; 2] = c.field("band")?;
+        let mut context = json!({"unit": "um", "mode": mode, "event": event});
+        let mut rules = Vec::new();
+        if c.fields.contains_key("threshold") {
+            context["threshold"] = json!(c.field::<i64>("threshold")?);
+            rules.push("above");
+        }
+        if c.fields.contains_key("band") {
+            let band: [i64; 2] = c.field("band")?;
+            ensure!(band[0] <= band[1], "reversed forecast band");
+            context["band"] = json!(band);
+            rules.push("within");
+        }
+        let scores: Vec<_> = rules.iter().map(|rule| format!("score-{rule}")).collect();
         let archive = Archive::memory()?;
         let public = Id::blob(PUBLIC);
         let disclosure_access = archive.blob(&grant, public)?.id;
@@ -71,19 +96,11 @@ impl Archive {
                 disclosure_access,
             )
         };
-        let projection = doc(
-            Kind::Projection,
-            json!({
-                "hull": hull,
-                "unit": "um",
-                "threshold": threshold,
-                "band": band,
-                "mode": mode,
-                "event": event,
-                "omissions": ["readings", "guarantees", "calibration", "physical verdicts"],
-            }),
-            vec![],
-        )?;
+        let mut disclosure = context.clone();
+        disclosure["hull"] = json!(hull);
+        disclosure["omissions"] =
+            json!(["readings", "guarantees", "calibration", "physical verdicts"]);
+        let projection = doc(Kind::Projection, disclosure, vec![])?;
         archive.document(
             &attest(projection, &c.scope, "projection", RESEARCH_POLICY, key)?,
             disclosure_access,
@@ -103,19 +120,10 @@ impl Archive {
             disclosure_access,
         )?;
         let mut queries = vec![];
-        for predicate in ["score-above", "score-within", "above", "within"] {
-            let target = doc(
-                Kind::Claim,
-                json!({
-                    "predicate": predicate,
-                    "unit": "um",
-                    "threshold": threshold,
-                    "band": band,
-                    "mode": mode,
-                    "event": event,
-                }),
-                vec![],
-            )?;
+        for predicate in scores.iter().map(String::as_str).chain(rules) {
+            let mut fields = context.clone();
+            fields["predicate"] = json!(predicate);
+            let target = doc(Kind::Claim, fields, vec![])?;
             let arg = doc(
                 Kind::Argument,
                 json!({"method":"certified-hull"}),
@@ -135,9 +143,11 @@ impl Archive {
         let projected = archive.snapshot("certified hull", BTreeSet::new())?;
         let source_head = self.deposit_manifest(s)?;
         let target_head = self.deposit_manifest(&projected)?;
-        let private = self
-            .blob(br#"{"purposes":["custody"],"version":1}"#, public)?
-            .id;
+        let private = self.blob(br#"{"purposes":["custody"],"version":1}"#, public)?;
+        ensure!(
+            private.availability == ObjectAvailability::Available,
+            ArchiveError::ProjectionMappingAccessWithdrawn
+        );
         let mapping = self.document(
             &Document::new(
                 Kind::Mapping,
@@ -145,7 +155,7 @@ impl Archive {
                 &c.scope,
                 json!({
                     "method": "certified-hull",
-                    "preserves": ["score-above","score-within"],
+                    "preserves": scores,
                     "omits": ["joint bounds","physical standing"],
                     "profile": Id::blob(PROFILE).to_string(),
                 }),
@@ -156,10 +166,9 @@ impl Archive {
                     link("target", projection),
                 ],
             )?,
-            private,
+            private.id,
         )?;
         let packet = archive.export(&projected, "read")?;
-        transaction.commit()?;
         Ok(Projection {
             packet,
             queries,

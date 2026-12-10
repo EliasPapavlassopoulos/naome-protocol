@@ -5,9 +5,9 @@ use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess, deposit_receipt},
     fixture::{self, Investigation, put},
-    learning::{Example, RejectionCode, TrainingRequest},
+    learning::{Example, LabelStanding, RejectionCode, TrainingRequest},
     profile::{Kind, PUBLIC, link},
-    store::Archive,
+    store::{Archive, Snapshot},
     wire::Id,
 };
 use serde_json::json;
@@ -89,12 +89,102 @@ fn withdrawing_the_only_correction_report_leaves_the_claim_unresolved() -> Resul
     assert_eq!(receipt.result, Some(Standing::Unresolved));
     assert!(receipt.horizon_complete && receipt.frontier.is_empty());
     assert_eq!(receipt.applicable_notices, [correction, withdrawal].into());
+    let impact = archive.impact_head(current.id()?, withdrawal, 1000, Some(query.policy))?;
+    assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
+    assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
+    let head = current.id()?;
+    let federation = naome_protocol::store::custody::Federation::new([head].into())?;
+    let review = federation.corrections(&[(&archive, head)], query.arguments[0], 1000)?;
+    assert_eq!(review.notices, receipt.applicable_notices);
     assert!(receipt.branches.is_empty());
     assert!(!receipt.obligations().is_empty());
     assert_eq!(
         serde_json::to_value(assess(&archive, &corrected, &query)?)?,
         serde_json::to_value(refutation)?
     );
+    Ok(())
+}
+
+#[test]
+fn correction_warrants_follow_the_surviving_attestation_and_route_each_withdrawal() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let query = threshold_query(&archive, &case)?;
+    let correction = fixture::notice(&archive, case.calibration, 80, 1)?;
+    let mut signatures = [
+        fixture::sign(&archive, correction, SCOPE, "calibration", 1)?,
+        fixture::sign(&archive, correction, SCOPE, "calibration", 2)?,
+    ];
+    signatures.sort();
+    let corrected = archive.snapshot("two attested signatures", [case.s0].into())?;
+    let first = withdraw(&archive, signatures[0])?;
+    let after_one = archive.snapshot("one attestation withdrawn", [corrected.id()?].into())?;
+    let receipt = assess(&archive, &after_one, &query)?;
+    assert_eq!(receipt.result, Some(Standing::Refuted));
+    assert!(receipt.horizon_complete && receipt.obligations().is_empty());
+    assert!(receipt.dependencies.contains(&signatures[1]));
+    assert!(!receipt.dependencies.contains(&signatures[0]));
+    let second = withdraw(&archive, signatures[1])?;
+    let after_both = archive.snapshot("both attestations withdrawn", [after_one.id()?].into())?;
+    let unsupported = assess(&archive, &after_both, &query)?;
+    assert_eq!(unsupported.result, Some(Standing::Unresolved));
+    assert_eq!(
+        unsupported.applicable_notices,
+        [correction, first, second].into()
+    );
+    let correction_withdrawal = withdraw(&archive, correction)?;
+    let head = archive.snapshot_id(
+        "correction and attestations withdrawn",
+        [after_both.id()?].into(),
+    )?;
+    let federation = naome_protocol::store::custody::Federation::new([head].into())?;
+    let review = federation.corrections(&[(&archive, head)], query.arguments[0], 1000)?;
+    assert_eq!(
+        review.notices,
+        [correction, first, second, correction_withdrawal].into()
+    );
+    for withdrawal in [first, second, correction_withdrawal] {
+        let impact = archive.impact_head(head, withdrawal, 1000, Some(query.policy))?;
+        assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
+        assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
+    }
+    Ok(())
+}
+
+#[test]
+fn question_follows_only_scoped_calibration_signatures_of_correction_notices() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let base = archive.head(case.s0)?;
+    let argument = archive.read(&base, case.queries[2].arguments[0], "read")?;
+    let plan = archive.read(&base, argument.one("plan")?, "read")?;
+    let question = plan.one("question")?;
+    let correction = fixture::notice(&archive, case.calibration, 80, 1)?;
+    let valid = fixture::sign(&archive, correction, SCOPE, "calibration", 1)?;
+    let wrong_scope = fixture::sign(&archive, correction, "other transition", "calibration", 1)?;
+    let wrong_role = fixture::sign(&archive, correction, SCOPE, "notice", 1)?;
+    let before = archive.snapshot("signed correction", [case.s0].into())?;
+    let report = archive.read(&before, correction, "read")?.one("evidence")?;
+    let wrong_target = fixture::sign(&archive, report, SCOPE, "calibration", 1)?;
+    let mut invalid = archive.read(&before, valid, "read")?;
+    invalid
+        .fields
+        .insert("signature".into(), json!("00".repeat(64)));
+    let forged = archive.document(&invalid, Id::blob(PUBLIC))?;
+    let withdrawal = withdraw(&archive, valid)?;
+    let unrelated = withdraw(&archive, wrong_scope)?;
+    let after = archive.snapshot("withdrawn signature", [before.id()?].into())?;
+
+    for (head, withdrawn) in [(&before, false), (&after, true)] {
+        let view = archive.question_at(Some(head.id()?), question, 1000)?;
+        assert!(!view.limited_coverage);
+        let contains = |id| view.records.iter().any(|row| row.id == id);
+        assert!(contains(correction) && contains(valid));
+        assert_eq!(contains(withdrawal), withdrawn);
+        for excluded in [wrong_scope, wrong_role, wrong_target, forged, unrelated] {
+            assert!(!contains(excluded));
+        }
+    }
     Ok(())
 }
 
@@ -227,6 +317,91 @@ fn malformed_calibration_notices_require_matching_scope_and_admitted_authority()
             expected == Standing::Unresolved
         );
     }
+    Ok(())
+}
+
+#[test]
+fn ambiguous_calibration_cannot_decide_a_measurement() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let query = &case.queries[2];
+    let other = put(
+        &archive,
+        Kind::Calibration,
+        "another certificate",
+        SCOPE,
+        json!({}),
+        vec![],
+    )?;
+    let report = put(
+        &archive,
+        Kind::Occurrence,
+        SUBJECT,
+        SCOPE,
+        json!({"unit":"um","bias":80}),
+        vec![],
+    )?;
+    let notice = put(
+        &archive,
+        Kind::Notice,
+        SUBJECT,
+        SCOPE,
+        json!({"unit":"um","bias":80,"mode":"axial","interval":[1,1]}),
+        vec![
+            link("calibration", case.calibration),
+            link("calibration", other),
+            link("evidence", report),
+        ],
+    )?;
+    let unsigned = archive.snapshot("unsigned notice", [case.s0].into())?;
+    assert_eq!(
+        assess(&archive, &unsigned, query)?.result,
+        Some(Standing::Supported)
+    );
+    fixture::sign(&archive, notice, SCOPE, "calibration", 1)?;
+    let head = archive.snapshot("ambiguous notice", [unsigned.id()?].into())?;
+    let assessment = assess(&archive, &head, query)?;
+    assert_eq!(assessment.result, Some(Standing::Unresolved));
+    assert!(!assessment.applicable_notices.contains(&notice));
+    let impact = archive.impact(&head, notice, 1000)?;
+    assert_eq!(impact.frontier, [notice].into());
+    assert!(impact.by_kind.is_empty());
+    Ok(())
+}
+
+#[test]
+fn shared_guarantees_do_not_extend_a_calibration_correction_to_a_later_event() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let source = archive.head(case.s0)?;
+    let first = &case.queries[2];
+    let mut later = first.clone();
+    let mut argument = archive.read(&source, first.arguments[0], "read")?;
+    argument.fields.insert("event".into(), json!(7));
+    for edge in argument.inputs.iter_mut().filter(|e| e.role == "reading") {
+        let mut reading = archive.read(&source, edge.target, "read")?;
+        reading.fields.insert("event".into(), json!(7));
+        edge.target = archive.document(&reading, Id::blob(PUBLIC))?;
+    }
+    later.arguments = archive.document(&argument, Id::blob(PUBLIC))?.into();
+    let before = archive.snapshot("later measurement", [case.s0].into())?;
+    let receipt = assess(&archive, &before, &later)?;
+    let receipt_id = deposit_receipt(&archive, &before, &later, &receipt)?;
+    let correction = fixture::notice(&archive, case.calibration, 80, 1)?;
+    let head = archive.snapshot("corrected first event", [before.id()?].into())?;
+    assert_eq!(
+        assess(&archive, &head, first)?.result,
+        Some(Standing::Refuted)
+    );
+    assert_eq!(
+        assess(&archive, &head, &later)?.result,
+        Some(Standing::Supported)
+    );
+    let impact = archive.impact_head(head.id()?, correction, 1000, Some(first.policy))?;
+    assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
+    assert!(impact.by_kind["argument"].contains(&first.arguments[0]));
+    assert!(!impact.by_kind["argument"].contains(&later.arguments[0]));
+    assert!(!impact.by_kind["assessment"].contains(&receipt_id));
     Ok(())
 }
 
@@ -593,6 +768,15 @@ fn correction_evidence_withdrawals_use_the_measurement_context() -> Result<()> {
     assert_eq!(retained.applicable_notices, [correction].into());
     assert!(retained.visible_notices.contains(&outside));
 
+    let impact = archive.impact(&radial, outside, 1000)?;
+    assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
+    assert!(
+        !impact
+            .by_kind
+            .values()
+            .any(|ids| ids.contains(&query.arguments[0]))
+    );
+
     let inside = withdraw_report(json!({"interval":[1,1]}))?;
     let final_head = archive.snapshot("one event withdrawn", [radial.id()?].into())?;
     let affected = assess(&archive, &final_head, &query)?;
@@ -796,6 +980,278 @@ fn scoped_withdrawal_rechecks_label_and_feature_uses_independently() -> Result<(
             .map(|r| r.code),
         Some(RejectionCode::ReassessmentRequired)
     );
+    Ok(())
+}
+
+#[test]
+fn training_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let query = threshold_query(&archive, &case)?;
+    let raw = raw_claim(&archive)?;
+    let profile = put(
+        &archive,
+        Kind::Profile,
+        SUBJECT,
+        "training-target",
+        json!({"target_type":"quantity","unit":"K"}),
+        vec![],
+    )?;
+    let value = json!({"kind":"quantity","ticks":296,"scale":0,"unit":"K"});
+    let typed = put(
+        &archive,
+        Kind::Claim,
+        SUBJECT,
+        SCOPE,
+        json!({"predicate":"training-target","target":value}),
+        vec![link("target-profile", profile)],
+    )?;
+    let mut features = Vec::new();
+    let mut withdrawals = Vec::new();
+    let mut expected = Vec::new();
+    for (method, role, claim, mode) in [
+        ("recorded-difference", "reading", raw, "axial"),
+        ("typed-outcome", "outcome", typed, "thermal"),
+    ] {
+        for (input_mode, input_event, declared_event, affected) in [
+            (mode, Some(1), Some(2), true),
+            (mode, Some(2), Some(1), false),
+            ("control", Some(1), None, false),
+            (mode, None, Some(2), true),
+            (mode, Some(1), None, true),
+        ] {
+            let (mut fields, links) = if claim == raw {
+                (
+                    json!({"gauge":"feature","positions":[0,250],"unit":"um"}),
+                    vec![],
+                )
+            } else {
+                (
+                    json!({"target":value}),
+                    vec![link("target-profile", profile)],
+                )
+            };
+            fields["mode"] = json!(input_mode);
+            if let Some(event) = input_event {
+                fields["event"] = json!(event);
+            }
+            let input = put(&archive, Kind::Occurrence, SUBJECT, SCOPE, fields, links)?;
+            let mut fields = json!({"method":method});
+            if let Some(event) = declared_event {
+                fields["event"] = json!(event);
+            }
+            features.push(put(
+                &archive,
+                Kind::Argument,
+                SUBJECT,
+                SCOPE,
+                fields,
+                vec![link("claim", claim), link(role, input)],
+            )?);
+            withdrawals.push((input, mode));
+            expected.push(affected.then_some(RejectionCode::ReassessmentRequired));
+        }
+    }
+    let before = archive.snapshot("argument feature cutoff", Default::default())?;
+    let result = assess(&archive, &before, &query)?;
+    assert_eq!(result.result, Some(Standing::Supported));
+    let receipt = deposit_receipt(&archive, &before, &query, &result)?;
+    let assessed = archive.snapshot("independent label receipt", [before.id()?].into())?;
+    let label = archive.label(&assessed, receipt, "synthetic", LabelSelector::Claim)?;
+    for (input, mode) in withdrawals {
+        signed_withdrawal(&archive, input, json!({"mode":mode,"interval":[1,1]}))?;
+    }
+    let after = archive.snapshot("scoped feature withdrawals", [assessed.id()?].into())?;
+    let mut request = TrainingRequest {
+        feature_cutoff: before.id()?,
+        label_head: after.id()?,
+        policy: query.policy,
+        standing: LabelStanding::Historical,
+        forecast_plan: None,
+        project: None,
+        examples: features
+            .into_iter()
+            .map(|feature| Example {
+                features: vec![feature],
+                label,
+                partition: "train".into(),
+            })
+            .collect(),
+        independent_roles: Default::default(),
+        binary: true,
+    };
+    let historical = archive.training_manifest(&request)?;
+    assert_eq!(historical.included().count(), expected.len());
+
+    request.standing = LabelStanding::Current;
+    let current = archive.training_manifest(&request)?;
+    let decisions: Vec<_> = current
+        .rows
+        .iter()
+        .map(|row| row.rejection.as_ref().map(|rejection| rejection.code))
+        .collect();
+    assert_eq!(
+        decisions, expected,
+        "cutoff {}, label head {}, policy {}",
+        request.feature_cutoff, request.label_head, request.policy
+    );
+    Ok(())
+}
+
+#[test]
+fn feature_groups_keep_their_own_withdrawal_scope() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let query = threshold_query(&archive, &case)?;
+    let group = |scope, inputs: &[Id]| {
+        put(
+            &archive,
+            Kind::Manifest,
+            "feature collection",
+            scope,
+            json!({}),
+            inputs.iter().map(|&id| link("member", id)).collect(),
+        )
+    };
+    let mut features = Vec::new();
+    let mut controls = Vec::new();
+    let mut notices = Vec::new();
+    for (name, scope, mode, event, affected) in [
+        ("withdrawn reading", SCOPE, "axial", Some(1), true),
+        ("other event", SCOPE, "axial", Some(2), false),
+        ("other mode", SCOPE, "radial", Some(1), false),
+        ("missing event", SCOPE, "axial", None, true),
+        ("other study", "independent-study", "axial", Some(1), false),
+    ] {
+        let mut fields = json!({"gauge":"feature","mode":mode,"positions":[0,250],"unit":"um"});
+        if let Some(event) = event {
+            fields["event"] = json!(event);
+        }
+        let reading = put(&archive, Kind::Occurrence, name, scope, fields, vec![])?;
+        let grouped = group("training-catalog", &[reading])?;
+        features.push((name, grouped, affected));
+        notices.push(reading);
+        if name == "withdrawn reading" {
+            controls.extend([
+                ("direct reading", reading, true),
+                ("same study group", group(scope, &[reading])?, true),
+                ("nested group", group("outer-catalog", &[grouped])?, true),
+            ]);
+        }
+    }
+    features.extend(controls);
+    let before = archive.snapshot("grouped feature cutoff", Default::default())?;
+    let label = independent_feature_label(&archive, &before, &query)?;
+    for target in notices {
+        signed_withdrawal(&archive, target, json!({"mode":"axial","interval":[1,1]}))?;
+    }
+    let after = archive.snapshot("grouped feature withdrawals", [before.id()?].into())?;
+    check_feature_withdrawal_rows(&archive, &before, &after, query.policy, label, &features)
+}
+
+#[test]
+fn imported_feature_groups_check_each_use_of_a_shared_calibration() -> Result<()> {
+    let sender = Archive::memory()?;
+    let case = fixture::seed(&sender)?;
+    let query = threshold_query(&sender, &case)?;
+    let earlier = measurement_at(&sender, &case, &query, "axial", 1)?.arguments[0];
+    let later = measurement_at(&sender, &case, &query, "axial", 2)?.arguments[0];
+    let group = |features: &[Id]| {
+        put(
+            &sender,
+            Kind::Manifest,
+            "shared calibration trial",
+            "trial-collection",
+            json!({}),
+            features.iter().map(|&id| link("member", id)).collect(),
+        )
+    };
+    let features = [
+        ("event 1 group", group(&[earlier])?, true),
+        ("event 2 group", group(&[later])?, false),
+        ("event 2 then 1", group(&[later, earlier])?, true),
+        ("direct event 2", later, false),
+    ];
+    let before = sender.snapshot("calibration feature cutoff", Default::default())?;
+    let calibration = sender.read(&before, earlier, "read")?.one("calibration")?;
+    assert_eq!(
+        calibration,
+        sender.read(&before, later, "read")?.one("calibration")?
+    );
+    let label = independent_feature_label(&sender, &before, &query)?;
+    signed_withdrawal(
+        &sender,
+        calibration,
+        json!({"mode":"axial","interval":[1,1]}),
+    )?;
+    let after = sender.snapshot("shared calibration withdrawal", [before.id()?].into())?;
+
+    let mut recipient = Archive::memory()?;
+    for snapshot in [&before, &after] {
+        let packet = sender.export(snapshot, "read")?;
+        assert_eq!(recipient.import_trusted_bundle(&packet)?, snapshot.id()?);
+    }
+    check_feature_withdrawal_rows(&recipient, &before, &after, query.policy, label, &features)
+}
+
+fn independent_feature_label(archive: &Archive, before: &Snapshot, query: &Query) -> Result<Id> {
+    let result = assess(archive, before, query)?;
+    assert_eq!(result.result, Some(Standing::Supported));
+    let receipt = deposit_receipt(archive, before, query, &result)?;
+    let labeled = archive.snapshot("independent label receipt", [before.id()?].into())?;
+    archive.label(&labeled, receipt, "synthetic", LabelSelector::Claim)
+}
+
+fn check_feature_withdrawal_rows(
+    archive: &Archive,
+    before: &Snapshot,
+    after: &Snapshot,
+    policy: Id,
+    label: Id,
+    features: &[(&str, Id, bool)],
+) -> Result<()> {
+    let mut request = TrainingRequest {
+        feature_cutoff: before.id()?,
+        label_head: after.id()?,
+        policy,
+        standing: LabelStanding::Historical,
+        forecast_plan: None,
+        project: None,
+        examples: features
+            .iter()
+            .map(|&(_, feature, _)| Example {
+                features: vec![feature],
+                label,
+                partition: "train".into(),
+            })
+            .collect(),
+        independent_roles: Default::default(),
+        binary: true,
+    };
+    let historical = archive.training_manifest(&request)?.included().count();
+    assert_eq!(historical, features.len());
+
+    request.standing = LabelStanding::Current;
+    let current = archive.training_manifest(&request)?;
+    let decisions: Vec<_> = features
+        .iter()
+        .zip(&current.rows)
+        .map(|(&(name, _, _), row)| (name, row.rejection.as_ref().map(|r| r.code)))
+        .collect();
+    let expected: Vec<_> = features
+        .iter()
+        .map(|&(name, _, affected)| {
+            (
+                name,
+                affected.then_some(RejectionCode::ReassessmentRequired),
+            )
+        })
+        .collect();
+    eprintln!(
+        "cutoff {}, label head {}, policy {}, historical {historical}, current {decisions:?}",
+        request.feature_cutoff, request.label_head, request.policy
+    );
+    assert_eq!(decisions, expected);
     Ok(())
 }
 
@@ -1236,5 +1692,128 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
             Some(Standing::Unresolved)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn typed_outcome_requires_a_surviving_attestation() -> Result<()> {
+    let archive = Archive::memory()?;
+    let key = |n| hex::encode(fixture::fixture_key(n).verifying_key().to_bytes());
+    let policy = put(
+        &archive,
+        Kind::Policy,
+        SUBJECT,
+        "research-policy",
+        json!({"keys":{"outcome":[key(1),key(2)],"notice":[key(9)]}}),
+        vec![],
+    )?;
+    let profile = put(
+        &archive,
+        Kind::Profile,
+        SUBJECT,
+        "training-target",
+        json!({"target_type":"quantity","unit":"K"}),
+        vec![],
+    )?;
+    let value = json!({"kind":"quantity","ticks":296,"scale":0,"unit":"K"});
+    let question = put(
+        &archive,
+        Kind::Question,
+        SUBJECT,
+        SCOPE,
+        json!({"title":"What was the measured temperature?"}),
+        vec![],
+    )?;
+    let claim = put(
+        &archive,
+        Kind::Claim,
+        SUBJECT,
+        SCOPE,
+        json!({"predicate":"training-target","target":value}),
+        vec![link("target-profile", profile), link("question", question)],
+    )?;
+    let reading = put(
+        &archive,
+        Kind::Occurrence,
+        SUBJECT,
+        SCOPE,
+        json!({"target":value,"mode":"thermal","event":4}),
+        vec![link("target-profile", profile)],
+    )?;
+    let arg = put(
+        &archive,
+        Kind::Argument,
+        SUBJECT,
+        SCOPE,
+        json!({"method":"typed-outcome"}),
+        vec![link("claim", claim), link("outcome", reading)],
+    )?;
+    let mut witnesses = [
+        fixture::sign(&archive, reading, SCOPE, "outcome", 1)?,
+        fixture::sign(&archive, reading, SCOPE, "outcome", 2)?,
+    ];
+    witnesses.sort();
+    let other_event = put(
+        &archive,
+        Kind::Notice,
+        SUBJECT,
+        SCOPE,
+        json!({"action":"withdraw","interval":[5,8],"reason":"Later events only"}),
+        vec![link("target", witnesses[0])],
+    )?;
+    fixture::sign(&archive, other_event, SCOPE, "notice", 9)?;
+    let query: Query = serde_json::from_value(
+        json!({"target":claim,"arguments":[arg],"policy":policy,"budget":1000}),
+    )?;
+    for (i, witness) in witnesses.iter().enumerate() {
+        let head = archive.snapshot("with valid witness", Default::default())?;
+        let receipt = assess(&archive, &head, &query)?;
+        assert_eq!(receipt.result, Some(Standing::Supported));
+        let check = receipt
+            .checks
+            .iter()
+            .find(|c| c.test == "typed outcome")
+            .unwrap();
+        assert_eq!(check.inputs.last(), Some(witness));
+        assert_eq!(receipt.applicable_notices.len(), 0, "surviving witness {i}");
+        let notice = withdraw(&archive, *witness)?;
+        let changed = archive.snapshot("published withdrawal", Default::default())?;
+        let impact = archive.impact_with_policy(&changed, notice, 1000, Some(policy))?;
+        assert!(impact.frontier.is_empty() && impact.by_kind["argument"].contains(&arg));
+        let view = archive.question_view(&changed, question, 1000)?;
+        assert!(!view.limited_coverage);
+        assert!(view.records.iter().any(|row| row.id == *witness));
+        assert!(view.records.iter().any(|row| row.id == notice));
+    }
+    let head = archive.snapshot("both witnesses withdrawn", Default::default())?;
+    let receipt = assess(&archive, &head, &query)?;
+    assert_eq!(receipt.result, Some(Standing::Unresolved));
+    assert_eq!(receipt.applicable_notices.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn the_two_gauge_warrant_needs_two_named_instruments() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let mut query = threshold_query(&archive, &case)?;
+    let base = archive.head(case.s0)?;
+    let mut argument = archive.read(&base, query.arguments[0], "read")?;
+    for (edge, name) in argument
+        .inputs
+        .iter_mut()
+        .filter(|e| e.role == "reading")
+        .zip(["", "  "])
+    {
+        let mut reading = archive.read(&base, edge.target, "read")?;
+        reading.fields.insert("gauge".into(), json!(name));
+        edge.target = archive.document(&reading, Id::blob(PUBLIC))?;
+    }
+    query.arguments = archive.document(&argument, Id::blob(PUBLIC))?.into();
+    let head = archive.snapshot("unnamed instruments", Default::default())?;
+    assert_eq!(
+        assess(&archive, &head, &query)?.result,
+        Some(Standing::Unresolved)
+    );
     Ok(())
 }

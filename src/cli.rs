@@ -1,4 +1,5 @@
 mod custody;
+mod projection;
 mod research;
 mod search;
 #[cfg(windows)]
@@ -196,7 +197,9 @@ pub enum ArchiveCommand {
     /// Inspect a question and its linked plans, selections, evidence, execution and closure records, claims and assessments.
     ///
     /// Readback attestations identify signatures valid under the named key. The recipient decides
-    /// which signers to trust. Chunk availability reports read access at this snapshot within the
+    /// which signers to trust. The view follows verified signatures on typed outcomes and calibration corrections
+    /// and notices targeting those signatures. Use assess to check their effect under a policy.
+    /// Chunk availability reports read access at this snapshot within the
     /// scan budget. Materialize the file to verify its complete contents.
     /// assessment_status distinguishes external, native and invalid_native assessment reports.
     /// Native status describes a readable report. Use replay to verify it.
@@ -215,8 +218,8 @@ pub enum ArchiveCommand {
     /// Scan a page of record identifiers. Examined counts include filtered and unreadable records. Resume at after until it is null.
     Discover {
         head: Id,
-        #[arg(long)]
-        kind: Option<String>,
+        #[arg(long, value_enum)]
+        kind: Option<Kind>,
         #[arg(long)]
         subject: Option<String>,
         #[arg(long)]
@@ -232,7 +235,7 @@ pub enum ArchiveCommand {
     /// Show or pin the active search snapshot.
     SearchHead {
         head: Option<Id>,
-        /// Follow the newest full local snapshot when one exists.
+        /// Follow the default snapshot. Returns null when no snapshot exists.
         #[arg(long, conflicts_with = "head")]
         clear: bool,
     },
@@ -327,6 +330,8 @@ pub enum ArchiveCommand {
     /// Cancel an unfinished paged import and reclaim its unshared staging data.
     ImportCancel { head: Id },
     /// Sign a minimal scoring-hull disclosure and write its packet to a new file.
+    /// Retry the same request and path after interruption. Writers coordinate through
+    /// the empty .nao-project.lock file in the output directory.
     Project {
         head: Id,
         receipt: Id,
@@ -355,7 +360,7 @@ pub enum ArchiveCommand {
         controller_key: PublicKey,
     },
     /// Derive a claim, check or conditional label from an immutable receipt.
-    /// Supplying both --check and --condition returns invalid_label_selector.
+    /// A blank check name or a check combined with --condition returns invalid_label_selector.
     Label {
         head: Id,
         receipt: Id,
@@ -462,6 +467,11 @@ fn unix_time() -> Result<u64> {
 
 /// The same failure envelope is used on CLI stderr and in a search-session response.
 pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
+    if let Some(rejection) = error.downcast_ref::<crate::executor::ReservationRejection>() {
+        let mut report = json!(rejection);
+        report["error"] = json!(format!("{error:#}"));
+        return report;
+    }
     if let Some(condition) =
         error.downcast_ref::<crate::investigation::SelectionInputsUnavailable>()
     {
@@ -474,10 +484,18 @@ pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
     if let Some(field) = error.downcast_ref::<crate::investigation::SelectionRequestMismatch>() {
         return json!({"code": "selection_request_mismatch", "field": field, "error": format!("{error:#}")});
     }
+    if let Some(field) = error.downcast_ref::<crate::adoption::EmptyAdoptionField>() {
+        return json!({"code": "invalid_adoption_plan", "field": field.0, "error": format!("{error:#}")});
+    }
+    if let Some(duplicate) = error.downcast_ref::<evaluation::DuplicateQueryReference>() {
+        return json!({"code": "duplicate_query_reference", "field": duplicate.field, "id": duplicate.id, "error": format!("{error:#}")});
+    }
     if let Some(duplicate) = error.downcast_ref::<evaluation::DuplicateArgument>() {
         return json!({"code": "duplicate_argument", "argument": duplicate.0, "error": format!("{error:#}")});
     }
     let code = if let Some(condition) = error.downcast_ref::<crate::store::ArchiveError>() {
+        json!(condition)
+    } else if let Some(condition) = error.downcast_ref::<projection::ProjectionError>() {
         json!(condition)
     } else if error.is::<learning::InvalidLabelSelector>() {
         json!(learning::RejectionCode::InvalidLabelSelector)
@@ -688,13 +706,13 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
         }
         ArchiveCommand::Heads => print(reader()?.releases()?),
         ArchiveCommand::Blob { file, access } => {
-            print(open()?.blob(&load(&file, MAX_BYTES)?, access.unwrap_or(public))?)
+            let bytes = load(&file, MAX_BYTES)?;
+            print(open()?.blob(&bytes, access.unwrap_or(public))?)
         }
         ArchiveCommand::Wire { file } => {
-            let db = open()?;
             let bytes = load(&file, MAX_BYTES)?;
             let r = Record::decode(&bytes)?;
-            print(db.record(&r)?)
+            print(open()?.record(&r)?)
         }
         ArchiveCommand::Put {
             file,
@@ -766,9 +784,6 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             budget,
         } => {
             let db = reader()?;
-            let kind = kind
-                .map(|s| serde_json::from_value::<Kind>(s.into()))
-                .transpose()?;
             print(db.discover_head(
                 head,
                 kind,
@@ -783,15 +798,23 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             print(LocalSearch::default().find_path(&db_path, arguments)?)
         }
         ArchiveCommand::SearchHead { head, clear } => {
-            let db = if head.is_some() || clear {
-                open()?
-            } else {
-                reader()?
-            };
-            if head.is_some() || clear {
-                db.set_search_head(head)?;
+            if clear {
+                if !db_path.try_exists()? {
+                    return print(None::<Id>);
+                }
+                let db = Archive::open_existing(&db_path)?;
+                db.set_search_head(None)?;
+                return print(
+                    db.default_search_id()?
+                        .map(|id| db.active_manifest_id(id))
+                        .transpose()?,
+                );
             }
-            print(db.search_head_id(None)?)
+            if let Some(head) = head {
+                Archive::open_existing(&db_path)?.set_search_head(Some(head))?;
+                return print(head);
+            }
+            print(reader()?.search_head_id(None)?)
         }
         ArchiveCommand::PrepareSearch(DeferredArgs(arguments)) => {
             print(LocalSearch::default().prepare(&Archive::open_existing(&db_path)?, arguments)?)
@@ -815,7 +838,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             explain_warrants,
         } => {
             let q = evaluation::Query::try_from(input::<evaluation::QueryInput>(&query)?)?;
-            evaluation::check_receipt_budget(&q)?;
+            evaluation::validate_query(&q)?;
             let db = open()?;
             let (id, r) = db.assess_and_deposit(head, &q)?;
             let mut output = json!({"id":id,"receipt":r,"assessment_scope":evaluation::AssessmentScope::new(head, &q, None)});
@@ -986,14 +1009,15 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             output: path,
             access,
         } => {
-            let db = open()?;
-            let disclosure = db.project_hull_with_access(
-                &db.head(head)?,
+            let db = Archive::open_existing(&db_path)?;
+            let disclosure = projection::project(
+                &db,
+                head,
                 receipt,
                 &signing_key(&key)?,
+                &path,
                 access.unwrap_or_else(|| Id::blob(profile::READ_ONLY)),
             )?;
-            output_json(&path, &disclosure.packet)?;
             print(
                 json!({"head":disclosure.packet.head,"queries":disclosure.queries,"private_mapping":disclosure.private_mapping}),
             )

@@ -1,5 +1,5 @@
 //! Snapshot identity, local catalog storage, and scoped manifest reads.
-use super::{Archive, ArchiveError};
+use super::{Archive, ArchiveError, ObjectAvailability};
 use crate::{
     profile::PUBLIC,
     wire::{Id, Record},
@@ -255,12 +255,11 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(crate) fn deposit_manifest(&self) -> Result<Id> {
-        match &self.view {
-            InventoryView::Materialized(snapshot) => self.archive.deposit_manifest(snapshot),
-            InventoryView::Paged(manifest) => {
-                Ok(self.archive.blob(&manifest.bytes()?, Id::blob(PUBLIC))?.id)
-            }
-        }
+        let manifest = match &self.view {
+            InventoryView::Materialized(snapshot) => snapshot.manifest(),
+            InventoryView::Paged(manifest) => manifest,
+        };
+        self.archive.deposit_manifest_blob(manifest)
     }
 
     pub(crate) fn may_be_notice(&self, id: Id) -> bool {
@@ -447,7 +446,7 @@ impl<'a> InventoryReader<'a> {
 
     pub(crate) fn read_for(&self, id: Id, purpose: &str) -> Result<Document> {
         self.archive
-            .read_with(id, |key| Ok(self.resolve_for(key, purpose)?.0))
+            .read_document_for(id, purpose, |key, usage| self.resolve_for(key, usage))
     }
 
     pub(crate) fn read_bounded(
@@ -605,8 +604,19 @@ impl Archive {
         Ok(s)
     }
 
+    /// Store the manifest for later replay. A prior withdrawal returns
+    /// `ArchiveError::SnapshotManifestWithdrawn` and keeps the bytes unavailable.
     pub fn deposit_manifest(&self, snapshot: &Snapshot) -> Result<Id> {
-        Ok(self.blob(&snapshot.manifest.bytes()?, Id::blob(PUBLIC))?.id)
+        self.deposit_manifest_blob(snapshot.manifest())
+    }
+
+    fn deposit_manifest_blob(&self, manifest: &Manifest) -> Result<Id> {
+        let deposit = self.blob(&manifest.bytes()?, Id::blob(PUBLIC))?;
+        ensure!(
+            deposit.availability == ObjectAvailability::Available,
+            ArchiveError::SnapshotManifestWithdrawn
+        );
+        Ok(deposit.id)
     }
 
     pub fn snapshot(&self, source: &str, parents: BTreeSet<Id>) -> Result<Snapshot> {
@@ -1044,11 +1054,15 @@ impl Archive {
 
     /// Resolve and decode both the record and its profile against the same inventory and custody cut.
     pub fn read_head(&self, head: Id, id: Id, purpose: &str) -> Result<crate::profile::Document> {
-        self.with_read_view(|| self.read_with(id, |input| self.point_bytes(head, input, purpose)))
+        self.with_read_view(|| {
+            self.read_document_for(id, purpose, |input, usage| {
+                self.point_member(head, input, usage)
+            })
+        })
     }
 
     pub fn resolve_head(&self, head: Id, id: Id, purpose: &str) -> Result<Vec<u8>> {
-        self.with_read_view(|| self.point_bytes(head, id, purpose))
+        self.with_read_view(|| Ok(self.point_member(head, id, purpose)?.0))
     }
     pub fn head(&self, id: Id) -> Result<Snapshot> {
         let mut snapshot = self.snapshot_header(id)?;
