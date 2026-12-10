@@ -4,7 +4,7 @@ NAOME Protocol records the evidence and assumptions behind scientific claims. A 
 
 ## Install
 
-Download the archive and matching SHA-256 file for your platform from [Releases](https://github.com/naome-core/naome-protocol/releases). Verify the checksum, extract the archive and add its directory to your PATH. To install from a source checkout, run `cargo install --locked --path .` with Rust and a C toolchain available.
+Download the archive and matching SHA-256 file for your platform from [Releases](https://github.com/naome-core/naome-protocol/releases). Verify the checksum, extract the archive and add its directory to your `PATH`. To install from a source checkout, run `cargo install --locked --path .` with Rust and a C toolchain available.
 
 ## Work in a local archive
 
